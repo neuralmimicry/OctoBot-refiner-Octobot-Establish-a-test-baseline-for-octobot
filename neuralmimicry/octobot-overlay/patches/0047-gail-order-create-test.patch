@@ -1,0 +1,176 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NeuralMimicry overlay <overlay@neuralmimicry.ai>
+Date: Wed, 2 Dec 2026 17:00:00 +0000
+Subject: [PATCH 47/47] test Gail market orders on the simulated exchange
+
+Tag: tests
+Ansible task: none (test-only)
+
+Drives Gail's canonical create-order body (exchange name, USD notional)
+through _async_create_order_on_exchange for a market buy and a market sell,
+and api.create_order with float arguments, on OctoBot's trader simulator.
+---
+ .../test_neuralmimicry_gail_order_create.py   | 154 ++++++++++++++++++
+ 1 file changed, 154 insertions(+)
+ create mode 100644 packages/tentacles/Services/Interfaces/web_interface/tests/test_neuralmimicry_gail_order_create.py
+
+diff --git a/packages/tentacles/Services/Interfaces/web_interface/tests/test_neuralmimicry_gail_order_create.py b/packages/tentacles/Services/Interfaces/web_interface/tests/test_neuralmimicry_gail_order_create.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..35d650428cc60f731ff1ebb4ce9b857b0934c303
+--- /dev/null
++++ b/packages/tentacles/Services/Interfaces/web_interface/tests/test_neuralmimicry_gail_order_create.py
+@@ -0,0 +1,154 @@
++#  NeuralMimicry overlay regression test: Gail market orders through the
++#  /api/orders create path, end to end on OctoBot's simulated exchange.
++#
++#  This library is free software; you can redistribute it and/or
++#  modify it under the terms of the GNU Lesser General Public
++#  License as published by the Free Software Foundation; either
++#  version 3.0 of the License, or (at your option) any later version.
++import decimal
++import os
++
++import pytest
++import pytest_asyncio
++
++import async_channel.util as channel_util
++import octobot_backtesting.api as backtesting_api
++import octobot_commons.constants as commons_constants
++import octobot_commons.tests.test_config as test_config
++import octobot_tentacles_manager.api as tentacles_manager_api
++import octobot_trading.api as trading_api
++import octobot_trading.enums as trading_enums
++import octobot_trading.exchange_channel as exchanges_channel
++import octobot_trading.exchanges as exchanges
++
++import tentacles.Services.Interfaces.web_interface.models.trading as trading_model
++import tests.test_utils.config as test_utils_config
++import tests.test_utils.test_exchanges as test_exchanges
++
++
++pytestmark = pytest.mark.asyncio
++
++SYMBOL = "BTC/USDT"
++MARK_PRICE = decimal.Decimal("1000")
++STARTING_USDT = decimal.Decimal("2000")
++STARTING_BTC = decimal.Decimal("1")
++
++
++def _gail_market_order(side, amount_usd):
++    # The canonical body Gail posts to /api/orders?action=create_order
++    # (gail src/trading/octobot.rs): exchange by name, USD notional only.
++    return {
++        "exchange": "binance",
++        "symbol": SYMBOL,
++        "side": side,
++        "type": "market",
++        "order_type": "market",
++        "amount": amount_usd,
++        "amount_usd": amount_usd,
++        "price": None,
++    }
++
++
++@pytest_asyncio.fixture
++async def simulated_exchange_manager(monkeypatch):
++    tentacles_manager_api.reload_tentacle_info()
++    config = test_config.load_test_config()
++    portfolio = config[commons_constants.CONFIG_SIMULATOR][commons_constants.CONFIG_STARTING_PORTFOLIO]
++    portfolio["USDT"] = float(STARTING_USDT)
++    portfolio["BTC"] = float(STARTING_BTC)
++    exchange_manager = test_exchanges.get_test_exchange_manager(config, "binance")
++    exchange_manager.tentacles_setup_config = test_utils_config.get_tentacles_setup_config()
++    exchange_manager.is_simulated = True
++    exchange_manager.is_backtesting = True
++    exchange_manager.use_cached_markets = False
++    backtesting = await backtesting_api.initialize_backtesting(
++        config,
++        exchange_ids=[exchange_manager.id],
++        matrix_id=None,
++        data_files=[os.path.join(test_config.TEST_CONFIG_FOLDER,
++                                 "AbstractExchangeHistoryCollector_1586017993.616272.data")])
++    exchange_manager.exchange = exchanges.ExchangeSimulator(exchange_manager.config, exchange_manager, backtesting)
++    try:
++        await exchange_manager.exchange.initialize()
++        for channel_type in (exchanges_channel.ExchangeChannel, exchanges_channel.TimeFrameExchangeChannel):
++            await channel_util.create_all_subclasses_channel(
++                channel_type, exchanges_channel.set_chan, exchange_manager=exchange_manager
++            )
++        trader = exchanges.TraderSimulator(config, exchange_manager)
++        await trader.initialize()
++        trading_api.force_set_mark_price(exchange_manager, SYMBOL, MARK_PRICE)
++        # The web interface resolves Gail's "exchange" name among the bot's exchange managers.
++        monkeypatch.setattr(trading_model.interfaces_util, "get_exchange_managers", lambda: [exchange_manager])
++        yield exchange_manager
++    finally:
++        for importer in backtesting_api.get_importers(exchange_manager.exchange.backtesting):
++            await backtesting_api.stop_importer(importer)
++        await exchange_manager.exchange.backtesting.stop()
++        await exchange_manager.stop()
++
++
++def _holdings(exchange_manager, currency):
++    return trading_api.get_portfolio_currency(exchange_manager, currency).total
++
++
++def _trade_for(exchange_manager, order_id):
++    trades = [
++        trade
++        for trade in trading_api.get_trade_history(exchange_manager)
++        if trade.origin_order_id == order_id
++    ]
++    assert len(trades) == 1, trades
++    return trades[0]
++
++
++def _assert_gail_reply(result, side, order_type_label):
++    # Gail only accepts a string id and reads id/order_id and status.
++    assert isinstance(result["id"], str) and result["id"]
++    assert result["order_id"] == result["id"]
++    assert result["status"]
++    assert result["symbol"] == SYMBOL
++    assert result["side"] == side
++    assert result["exchange"] == "binance"
++    assert result["type"] == order_type_label
++
++
++async def test_gail_market_buy_by_amount_usd_creates_the_order(simulated_exchange_manager):
++    result = await trading_model._async_create_order_on_exchange(_gail_market_order("buy", 25.0))
++
++    _assert_gail_reply(result, "buy", "BUY MARKET")
++    trade = _trade_for(simulated_exchange_manager, result["id"])
++    # 25 USD at a 1000 USDT mark price is 0.025 BTC, built and filled as Decimals.
++    assert trade.trade_type is trading_enums.TraderOrderType.BUY_MARKET
++    assert isinstance(trade.executed_quantity, decimal.Decimal)
++    assert trade.executed_quantity == decimal.Decimal("0.025")
++    assert trade.executed_price == MARK_PRICE
++    assert _holdings(simulated_exchange_manager, "USDT") == STARTING_USDT - decimal.Decimal("25")
++    assert _holdings(simulated_exchange_manager, "BTC") > STARTING_BTC
++
++
++async def test_gail_market_sell_by_amount_usd_creates_the_order(simulated_exchange_manager):
++    result = await trading_model._async_create_order_on_exchange(_gail_market_order("sell", 40.0))
++
++    _assert_gail_reply(result, "sell", "SELL MARKET")
++    trade = _trade_for(simulated_exchange_manager, result["id"])
++    assert trade.trade_type is trading_enums.TraderOrderType.SELL_MARKET
++    assert isinstance(trade.executed_quantity, decimal.Decimal)
++    assert trade.executed_quantity == decimal.Decimal("0.04")
++    assert trade.executed_price == MARK_PRICE
++    assert _holdings(simulated_exchange_manager, "BTC") == STARTING_BTC - decimal.Decimal("0.04")
++    assert _holdings(simulated_exchange_manager, "USDT") > STARTING_USDT
++
++
++async def test_create_order_api_accepts_float_callers(simulated_exchange_manager):
++    # Other callers of octobot_trading.api.create_order may still pass floats.
++    order = await trading_api.create_order(
++        simulated_exchange_manager,
++        trading_enums.TraderOrderType.SELL_MARKET,
++        SYMBOL,
++        current_price=1000.0,
++        quantity=0.1,
++        price=1000.0,
++    )
++    assert order is not None
++    assert order.origin_quantity == decimal.Decimal("0.1")
++    assert _holdings(simulated_exchange_manager, "BTC") == STARTING_BTC - decimal.Decimal("0.1")
