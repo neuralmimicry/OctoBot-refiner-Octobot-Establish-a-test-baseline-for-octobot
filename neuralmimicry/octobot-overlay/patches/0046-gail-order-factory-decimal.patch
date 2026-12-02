@@ -1,0 +1,121 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NeuralMimicry overlay <overlay@neuralmimicry.ai>
+Date: Wed, 2 Dec 2026 17:00:00 +0000
+Subject: [PATCH 46/47] build Gail orders with the order factory and Decimals
+
+Tag: build
+Ansible task: none (fixes patch 0012's create path)
+
+octobot_trading.api.create_order called Trader.create_order_instance, which
+does not exist, so every Gail POST /api/orders create raised AttributeError
+(HTTP 500). Build the order with order_factory.create_order_instance using
+Decimals (Order arithmetic rejects floats), submit it with
+trader.create_order, and let the Gail path pass its adapted Decimals. A
+market order can be filled and cleared during creation, so the Gail reply
+is dumped with the exchange manager that created it.
+---
+ .../web_interface/models/trading.py           | 19 ++++++++-----
+ .../trading/octobot_trading/api/orders.py     | 27 +++++++++++++------
+ 2 files changed, 31 insertions(+), 15 deletions(-)
+
+diff --git a/packages/tentacles/Services/Interfaces/web_interface/models/trading.py b/packages/tentacles/Services/Interfaces/web_interface/models/trading.py
+index 0f1d797cf2fc1d977ae2e1912bc3ced06bb7b7a8..cec45359069c128e77ff5ea4f1ade67c6c57f925 100644
+--- a/packages/tentacles/Services/Interfaces/web_interface/models/trading.py
++++ b/packages/tentacles/Services/Interfaces/web_interface/models/trading.py
+@@ -367,7 +367,10 @@ MARGIN = "margin"
+ UNREALIZED_PNL = "unrealized_pnl"
+ 
+ 
+-def _dump_order(order, is_simulated):
++def _dump_order(order, is_simulated, exchange_manager=None):
++    # An order filled during creation (a market order) is already cleared and
++    # has no exchange_manager: callers that created it pass theirs instead.
++    exchange_manager = order.exchange_manager or exchange_manager
+     try:
+         market = _get_market(order.symbol)
+         return {
+@@ -375,10 +378,10 @@ def _dump_order(order, is_simulated):
+             TYPE: order.order_type.name.replace("_", " "),
+             PRICE: order.origin_price if not order.origin_stop_price else order.origin_stop_price,
+             AMOUNT: order.origin_quantity,
+-            EXCHANGE: order.exchange_manager.exchange.name if order.exchange_manager else '',
++            EXCHANGE: exchange_manager.exchange.name if exchange_manager else '',
+             DATE: _convert_timestamp(order.creation_time),
+             TIME: order.creation_time,
+-            COST: _convert_amount(order.exchange_manager, order.total_cost, market) or order.total_cost,
++            COST: _convert_amount(exchange_manager, order.total_cost, market) or order.total_cost,
+             MARKET: market,
+             SIMULATED_OR_REAL: (
+                 "Simulated" if is_simulated
+@@ -524,19 +527,21 @@ async def _async_create_order_on_exchange(order_description):
+         price,
+         truncate=True,
+     )
++    # Pass the adapted Decimals unchanged: Order arithmetic is Decimal only
++    # and a float raises TypeError inside the trader.
+     created_order = await trading_api.create_order(
+         exchange_manager=exchange_manager,
+         order_type=order_type,
+         symbol=symbol,
+-        current_price=float(current_price),
+-        quantity=float(adapted_quantity),
+-        price=float(adapted_price),
++        current_price=current_price,
++        quantity=adapted_quantity,
++        price=adapted_price,
+         force_if_disabled=True,
+     )
+     if created_order is None:
+         raise RuntimeError("OctoBot did not return the created Gail order")
+ 
+-    result = _dump_order(created_order, False)
++    result = _dump_order(created_order, False, exchange_manager)
+     if not isinstance(result, dict):
+         raise RuntimeError("OctoBot could not serialize the created Gail order")
+     order_id = result.get("id") or result.get("order_id") or result.get("ID")
+diff --git a/packages/trading/octobot_trading/api/orders.py b/packages/trading/octobot_trading/api/orders.py
+index db390dfd4bb23db3b26f896dce82378a22a692f8..456f62b93f9b277cd01d1db2ba83263eb6d96477 100644
+--- a/packages/trading/octobot_trading/api/orders.py
++++ b/packages/trading/octobot_trading/api/orders.py
+@@ -27,22 +27,33 @@ import octobot_trading.storage as storage
+ LOGGER = logging.get_logger(constants.API_LOGGER_TAG)
+ 
+ 
++def _as_order_decimal(value) -> decimal.Decimal:
++    # str() keeps a float such as 0.1 as 0.1 rather than its binary expansion
++    return value if isinstance(value, decimal.Decimal) else decimal.Decimal(str(value))
++
++
+ async def create_order(exchange_manager,
+                        order_type: octobot_trading.enums.TraderOrderType,
+                        symbol: str,
+-                       current_price: float,
+-                       quantity: float,
+-                       price: float,
++                       current_price: decimal.Decimal,
++                       quantity: decimal.Decimal,
++                       price: decimal.Decimal,
+                        wait_for_creation=True,
+                        creation_timeout=constants.INDIVIDUAL_ORDER_SYNC_TIMEOUT,
+                        force_if_disabled=True
+     ) -> personal_data.Order:
++    # Trader has no create_order_instance: orders are built by the order factory,
++    # whose prices and quantities are Decimals (floats break Order arithmetic).
++    order = personal_data.create_order_instance(
++        trader=exchange_manager.trader,
++        order_type=order_type,
++        symbol=symbol,
++        current_price=_as_order_decimal(current_price),
++        quantity=_as_order_decimal(quantity),
++        price=_as_order_decimal(price),
++    )
+     return await exchange_manager.trader.create_order(
+-        exchange_manager.trader.create_order_instance(order_type=order_type,
+-                                                      symbol=symbol,
+-                                                      current_price=current_price,
+-                                                      quantity=quantity,
+-                                                      price=price),
++        order,
+         wait_for_creation=wait_for_creation,
+         creation_timeout=creation_timeout,
+         force_if_disabled=force_if_disabled
