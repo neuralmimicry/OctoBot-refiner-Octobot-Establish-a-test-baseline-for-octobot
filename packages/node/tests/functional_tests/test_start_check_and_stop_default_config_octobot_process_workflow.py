@@ -37,7 +37,15 @@ from tests.scheduler import temp_dbos_scheduler
 
 _T_ENQUEUE_SECONDS = 30.0
 _T_INIT_SECONDS = 60.0
-_T_STOP_SEND_SECONDS = 30.0
+# Stopping waits until persisted automation state confirms the stop, retrying
+# across child-workflow hand-offs for up to
+# AUTOMATION_STOP_CONFIRMATION_TIMEOUT_SECONDS
+# (scheduler.tasks.send_stop_actions_to_active_automation). The test must not be
+# stricter than that contract, or a loaded CI runner fails a stop that is still
+# within its deadline.
+_T_STOP_SEND_SECONDS = (
+    octobot_node_constants_module.AUTOMATION_STOP_CONFIRMATION_TIMEOUT_SECONDS + 15.0
+)
 _T_RESTART_ENQUEUE_SECONDS = 30.0
 _T_RESTART_INIT_SECONDS = 60.0
 
