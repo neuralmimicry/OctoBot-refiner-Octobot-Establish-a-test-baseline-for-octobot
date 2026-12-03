@@ -32,10 +32,13 @@ async def _wait_for_web_interface_started(
     max_wait_seconds: float = web_interface_tests.MAX_START_TIME,
 ) -> None:
     launch_time = time.time()
-    while not web_interface_instance.started and time.time() - launch_time < max_wait_seconds:
-        await asyncio.sleep(0.3)
-    if not web_interface_instance.started:
-        raise RuntimeError("Web interface did not start in time")
+    while (
+        not web_interface_tests._is_web_interface_listening(web_interface_instance)
+        and time.time() - launch_time < max_wait_seconds
+    ):
+        await asyncio.sleep(web_interface_tests.WEB_INTERFACE_READY_POLL_SECONDS)
+    if not web_interface_tests._is_web_interface_listening(web_interface_instance):
+        raise RuntimeError("Web interface did not start listening in time")
 
 
 def _join_web_interface_thread(start_thread: threading.Thread) -> None:
