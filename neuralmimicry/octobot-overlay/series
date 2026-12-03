@@ -53,3 +53,5 @@ patches/0044-candle-route-crawler-contract-legacy.patch tests legacy-web-tests
 patches/0045-beta3-market-history-test-layout.patch tests legacy-web-tests
 patches/0046-gail-order-factory-decimal.patch build
 patches/0047-gail-order-create-test.patch tests
+patches/0048-gail-order-fill-race-portfolio-resync.patch build
+patches/0049-gail-order-fill-race-test.patch tests

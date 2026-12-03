@@ -1,0 +1,117 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NeuralMimicry overlay <overlay@neuralmimicry.ai>
+Date: Thu, 3 Dec 2026 02:00:00 +0000
+Subject: [PATCH 48/49] complete accepted orders after a racing balance refresh
+
+Tag: build
+Ansible task: none (octobot_trading fix, like patch 0046)
+
+A market order can fill on the exchange while its create request is in
+flight. When a balance refresh that already shows the fill lands before
+the order's OpenOrderState locks its available funds, the lock goes
+negative: PortfolioNegativeValueError escapes Trader._create_new_order,
+Trader.create_order logs it and returns None, and Gail's POST
+/api/orders gets HTTP 500 for an order the exchange filled (bitget
+DOGE/USDT, 3 Dec 2026).
+
+When the exchange has accepted the order and its open state failed this
+way, recover as OrdersProducer already does for new exchange orders
+whose init raced with the portfolio: refresh the portfolio from the
+exchange, then complete the open state through on_refresh_successful,
+without locking funds the refreshed balance already accounts for.
+Return the order. A failed refresh is logged and does not hide the
+order. Orders the exchange did not accept, and other states, raise as
+before.
+---
+ .../exchanges/traders/trader.py               | 43 ++++++++++++++++++-
+ 1 file changed, 42 insertions(+), 1 deletion(-)
+
+diff --git a/packages/trading/octobot_trading/exchanges/traders/trader.py b/packages/trading/octobot_trading/exchanges/traders/trader.py
+index 84fe4a827fe168d5abdfea51271b652604ff67ec..077409bd37fcc509e67d0997246698172beb8c37 100644
+--- a/packages/trading/octobot_trading/exchanges/traders/trader.py
++++ b/packages/trading/octobot_trading/exchanges/traders/trader.py
+@@ -28,6 +28,7 @@ import octobot_commons.enums
+ import octobot_trading.personal_data.orders.order_factory as order_factory
+ import octobot_trading.personal_data.orders.order_util as order_util
+ import octobot_trading.personal_data.orders.decimal_order_adapter as decimal_order_adapter
++import octobot_trading.personal_data.orders.states.open_order_state as open_order_state
+ import octobot_trading.personal_data.trades.trade_factory as trade_factory
+ import octobot_trading.enums as enums
+ import octobot_trading.constants
+@@ -73,6 +74,11 @@ def authentication_required(func):
+     return authenticated_wrapper
+ 
+ 
++def _is_uninitialized_open_order(order) -> bool:
++    # an open state whose initialization raised before it completed
++    return isinstance(order.state, open_order_state.OpenOrderState) and not order.state.is_initialized
++
++
+ class Trader(util.Initializable):
+     NO_HISTORY_MESSAGE = "Starting a fresh new trading session using the current portfolio as a profitability " \
+                          "reference."
+@@ -401,6 +407,7 @@ class Trader(util.Initializable):
+         """
+         updated_order = new_order
+         is_pending_creation = False
++        is_accepted_by_exchange = False
+         if not self.simulate and not new_order.is_self_managed() and (
+             new_order.is_in_active_inactive_transition or new_order.is_active
+         ):
+@@ -420,6 +427,7 @@ class Trader(util.Initializable):
+             )
+             if created_order is None:
+                 return None
++            is_accepted_by_exchange = True
+             self.logger.debug(f"Successfully created order on {self.exchange_manager.exchange_name}: {logging.get_private_minimized_message_if_necessary(created_order)}")
+ 
+             # get real order from exchange
+@@ -457,7 +465,12 @@ class Trader(util.Initializable):
+                 )
+ 
+         try:
+-            await updated_order.initialize()
++            try:
++                await updated_order.initialize()
++            except errors.PortfolioNegativeValueError as err:
++                if not (is_accepted_by_exchange and _is_uninitialized_open_order(updated_order)):
++                    raise
++                await self._complete_open_order_init_after_portfolio_refresh(updated_order, err)
+             if is_pending_creation and wait_for_creation \
+                     and updated_order.state is not None and updated_order.state.is_pending()\
+                     and self.exchange_manager.exchange_personal_data.orders_manager.enable_order_auto_synchronization:
+@@ -471,6 +484,34 @@ class Trader(util.Initializable):
+                 updated_order.is_in_active_inactive_transition = False
+         return updated_order
+ 
++    async def _complete_open_order_init_after_portfolio_refresh(
++        self, order, err: errors.PortfolioNegativeValueError
++    ):
++        """
++        The exchange accepted this order, but a portfolio refresh that already includes it (funds locked on the
++        exchange, or spent by an instant fill) landed before its open state locked its available funds, so locking
++        them again went negative. Recover like OrdersProducer does for new exchange orders whose init raced with
++        the portfolio: resync the portfolio from the exchange, then complete the open state without locking funds.
++        The order exists on the exchange: return it instead of reporting a failed creation.
++        """
++        self.logger.warning(
++            f"Portfolio was refreshed from {self.exchange_manager.exchange_name} before the order it accepted could "
++            f"lock its funds ({err}): resynchronizing the portfolio instead. "
++            f"Order: {logging.get_private_minimized_message_if_necessary(order)}"
++        )
++        try:
++            await self.exchange_manager.exchange_personal_data.portfolio_manager.refresh_real_trader_portfolio(
++                force_manual_refresh=True
++            )
++        except Exception as refresh_err:
++            # best effort: the order is live on the exchange whether or not this refresh worked
++            self.logger.exception(
++                refresh_err, True,
++                f"Failed to resynchronize portfolio after creating order: {refresh_err}. "
++                f"Order: {logging.get_private_minimized_message_if_necessary(order)}"
++            )
++        await order.state.on_refresh_successful()
++
+     def get_take_profit_order_type(self, base_order, order_type: enums.TraderOrderType) -> enums.TraderOrderType:
+         """
+         Returns the adapted take profit order enums.TraderOrderType.

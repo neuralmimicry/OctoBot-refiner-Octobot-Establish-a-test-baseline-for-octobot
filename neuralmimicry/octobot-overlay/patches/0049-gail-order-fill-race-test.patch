@@ -1,0 +1,298 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NeuralMimicry overlay <overlay@neuralmimicry.ai>
+Date: Thu, 3 Dec 2026 02:00:00 +0000
+Subject: [PATCH 49/49] test Gail market sells filled before funds are locked
+
+Tag: tests
+Ansible task: none (test-only)
+
+Reproduces the 3 Dec 2026 race on the trader's real-exchange path with a
+stubbed exchange: the order comes back open with its quantity filled,
+after a balance refresh that already shows the fill. Gail's canonical
+sell body must return the order (not a 500), submit once, resync the
+portfolio and leave it at the exchange balance. A failed resync still
+returns the order; an exchange refusal and an oversell on the trader
+simulator still fail.
+---
+ ...test_neuralmimicry_gail_order_fill_race.py | 272 ++++++++++++++++++
+ 1 file changed, 272 insertions(+)
+ create mode 100644 packages/tentacles/Services/Interfaces/web_interface/tests/test_neuralmimicry_gail_order_fill_race.py
+
+diff --git a/packages/tentacles/Services/Interfaces/web_interface/tests/test_neuralmimicry_gail_order_fill_race.py b/packages/tentacles/Services/Interfaces/web_interface/tests/test_neuralmimicry_gail_order_fill_race.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..99a585096f741498b3780259bef7022de3b1cc01
+--- /dev/null
++++ b/packages/tentacles/Services/Interfaces/web_interface/tests/test_neuralmimicry_gail_order_fill_race.py
+@@ -0,0 +1,272 @@
++#  NeuralMimicry overlay regression test: a Gail market order that the exchange
++#  fills before OctoBot's open order state locks its funds.
++#
++#  Production, 3 Dec 2026: bitget returned a DOGE/USDT market sell as open, but
++#  a balance refresh that already showed the fill landed first. The open state
++#  then tried to lock the sold DOGE again, raised PortfolioNegativeValueError,
++#  the trader returned no order and Gail got an HTTP 500 for a filled sale.
++#
++#  This library is free software; you can redistribute it and/or
++#  modify it under the terms of the GNU Lesser General Public
++#  License as published by the Free Software Foundation; either
++#  version 3.0 of the License, or (at your option) any later version.
++import contextlib
++import decimal
++import os
++import time
++from unittest import mock
++
++import pytest
++import pytest_asyncio
++
++import async_channel.util as channel_util
++import octobot_backtesting.api as backtesting_api
++import octobot_commons.constants as commons_constants
++import octobot_commons.tests.test_config as test_config
++import octobot_tentacles_manager.api as tentacles_manager_api
++import octobot_trading.api as trading_api
++import octobot_trading.constants as trading_constants
++import octobot_trading.enums as trading_enums
++import octobot_trading.errors as trading_errors
++import octobot_trading.exchange_channel as exchanges_channel
++import octobot_trading.exchanges as exchanges
++
++import tentacles.Services.Interfaces.web_interface.models.trading as trading_model
++import tests.test_utils.config as test_utils_config
++import tests.test_utils.test_exchanges as test_exchanges
++
++
++pytestmark = pytest.mark.asyncio
++
++SYMBOL = "BTC/USDT"
++MARK_PRICE = decimal.Decimal("1000")
++STARTING_USDT = decimal.Decimal("2000")
++# Selling 40 USD (0.04 BTC) out of 0.05 BTC: like the incident (18.6271 of
++# 18.937 DOGE), what is left after the fill is less than the order quantity.
++STARTING_BTC = decimal.Decimal("0.05")
++SELL_USD = 40.0
++SOLD_BTC = decimal.Decimal("0.04")
++EXCHANGE_ORDER_ID = "1301234567890123456"
++
++
++def _gail_market_order(side, amount_usd):
++    # The canonical body Gail posts to /api/orders?action=create_order
++    # (gail src/trading/octobot.rs): exchange by name, USD notional only.
++    return {
++        "exchange": "binance",
++        "symbol": SYMBOL,
++        "side": side,
++        "type": "market",
++        "order_type": "market",
++        "amount": amount_usd,
++        "amount_usd": amount_usd,
++        "price": None,
++    }
++
++
++def _balance_after_fill():
++    # What the exchange balance endpoint reports once the sell has filled.
++    btc = STARTING_BTC - SOLD_BTC
++    usdt = STARTING_USDT + SOLD_BTC * MARK_PRICE
++    return {
++        "BTC": {trading_constants.CONFIG_PORTFOLIO_FREE: btc, trading_constants.CONFIG_PORTFOLIO_TOTAL: btc},
++        "USDT": {trading_constants.CONFIG_PORTFOLIO_FREE: usdt, trading_constants.CONFIG_PORTFOLIO_TOTAL: usdt},
++    }
++
++
++def _exchange_open_market_order(side, quantity):
++    # The created order as bitget reports it: still "open", but with its
++    # quantity already filled, which is the amount the open state locks.
++    columns = trading_enums.ExchangeConstantsOrderColumns
++    return {
++        columns.ID.value: EXCHANGE_ORDER_ID,
++        columns.EXCHANGE_ID.value: EXCHANGE_ORDER_ID,
++        columns.SYMBOL.value: SYMBOL,
++        columns.TYPE.value: trading_enums.TradeOrderType.MARKET.value,
++        columns.SIDE.value: side.value,
++        columns.AMOUNT.value: float(quantity),
++        columns.FILLED.value: float(quantity),
++        columns.PRICE.value: float(MARK_PRICE),
++        columns.STATUS.value: trading_enums.OrderStatus.OPEN.value,
++        columns.TIMESTAMP.value: time.time(),
++    }
++
++
++async def _apply_exchange_balance(exchange_manager):
++    # The same call BalanceProducer makes after fetching the exchange balance.
++    await exchange_manager.exchange_personal_data.handle_portfolio_update(
++        balance=_balance_after_fill(), should_notify=False, is_diff_update=False
++    )
++
++
++@pytest_asyncio.fixture
++async def simulated_exchange_manager(monkeypatch):
++    tentacles_manager_api.reload_tentacle_info()
++    config = test_config.load_test_config()
++    portfolio = config[commons_constants.CONFIG_SIMULATOR][commons_constants.CONFIG_STARTING_PORTFOLIO]
++    portfolio["USDT"] = float(STARTING_USDT)
++    portfolio["BTC"] = float(STARTING_BTC)
++    exchange_manager = test_exchanges.get_test_exchange_manager(config, "binance")
++    exchange_manager.tentacles_setup_config = test_utils_config.get_tentacles_setup_config()
++    exchange_manager.is_simulated = True
++    exchange_manager.is_backtesting = True
++    exchange_manager.use_cached_markets = False
++    backtesting = await backtesting_api.initialize_backtesting(
++        config,
++        exchange_ids=[exchange_manager.id],
++        matrix_id=None,
++        data_files=[os.path.join(test_config.TEST_CONFIG_FOLDER,
++                                 "AbstractExchangeHistoryCollector_1586017993.616272.data")])
++    exchange_manager.exchange = exchanges.ExchangeSimulator(exchange_manager.config, exchange_manager, backtesting)
++    try:
++        await exchange_manager.exchange.initialize()
++        for channel_type in (exchanges_channel.ExchangeChannel, exchanges_channel.TimeFrameExchangeChannel):
++            await channel_util.create_all_subclasses_channel(
++                channel_type, exchanges_channel.set_chan, exchange_manager=exchange_manager
++            )
++        trader = exchanges.TraderSimulator(config, exchange_manager)
++        await trader.initialize()
++        trading_api.force_set_mark_price(exchange_manager, SYMBOL, MARK_PRICE)
++        # The web interface resolves Gail's "exchange" name among the bot's exchange managers.
++        monkeypatch.setattr(trading_model.interfaces_util, "get_exchange_managers", lambda: [exchange_manager])
++        yield exchange_manager
++    finally:
++        exchange_manager.trader.simulate = True
++        for importer in backtesting_api.get_importers(exchange_manager.exchange.backtesting):
++            await backtesting_api.stop_importer(importer)
++        await exchange_manager.exchange.backtesting.stop()
++        await exchange_manager.stop()
++
++
++@contextlib.contextmanager
++def _live_exchange(exchange_manager, create_order, refresh_real_trader_portfolio):
++    # Send orders through the trader's real-exchange path (Trader._create_new_order
++    # with simulate False) against a stubbed exchange and balance endpoint.
++    portfolio_manager = exchange_manager.exchange_personal_data.portfolio_manager
++    exchange_manager.trader.simulate = False
++    try:
++        with mock.patch.object(
++            exchange_manager.exchange, "create_order", mock.AsyncMock(side_effect=create_order)
++        ) as create_order_mock, mock.patch.object(
++            portfolio_manager, "refresh_real_trader_portfolio",
++            mock.AsyncMock(side_effect=refresh_real_trader_portfolio)
++        ) as refresh_mock:
++            yield create_order_mock, refresh_mock
++    finally:
++        exchange_manager.trader.simulate = True
++
++
++def _holdings(exchange_manager, currency):
++    asset = trading_api.get_portfolio_currency(exchange_manager, currency)
++    return asset.available, asset.total
++
++
++def _assert_gail_reply(result, side, order_type_label):
++    # Gail only accepts a string id and reads id/order_id and status.
++    assert isinstance(result["id"], str) and result["id"]
++    assert result["order_id"] == result["id"]
++    assert result["status"]
++    assert result["symbol"] == SYMBOL
++    assert result["side"] == side
++    assert result["exchange"] == "binance"
++    assert result["type"] == order_type_label
++
++
++async def test_gail_market_sell_filled_before_open_state_returns_the_order(simulated_exchange_manager):
++    exchange_manager = simulated_exchange_manager
++
++    async def _exchange_fills_while_creating(**kwargs):
++        # While the create request is in flight the sell fills, and a balance
++        # refresh that already shows the fill lands before Bitget's reply.
++        await _apply_exchange_balance(exchange_manager)
++        return _exchange_open_market_order(kwargs["side"], kwargs["quantity"])
++
++    async def _exchange_balance_resync(**_):
++        await _apply_exchange_balance(exchange_manager)
++        return True
++
++    with _live_exchange(
++        exchange_manager, _exchange_fills_while_creating, _exchange_balance_resync
++    ) as (create_order_mock, refresh_mock):
++        result = await trading_model._async_create_order_on_exchange(_gail_market_order("sell", SELL_USD))
++
++    # Gail gets the order the exchange accepted instead of an HTTP 500 ...
++    _assert_gail_reply(result, "sell", "SELL MARKET")
++    # ... which was submitted exactly once.
++    create_order_mock.assert_awaited_once()
++    assert create_order_mock.await_args.kwargs["quantity"] == SOLD_BTC
++    # The portfolio is resynchronized from the exchange instead of going negative.
++    refresh_mock.assert_awaited_once_with(force_manual_refresh=True)
++    left_btc = STARTING_BTC - SOLD_BTC
++    assert _holdings(exchange_manager, "BTC") == (left_btc, left_btc)
++    usdt = STARTING_USDT + SOLD_BTC * MARK_PRICE
++    assert _holdings(exchange_manager, "USDT") == (usdt, usdt)
++    # OctoBot tracks the exchange's order, so its fill is picked up by the next
++    # order sync, and its funds are not locked a second time.
++    orders_manager = exchange_manager.exchange_personal_data.orders_manager
++    order = orders_manager.get_order(result["id"])
++    assert order.exchange_order_id == EXCHANGE_ORDER_ID
++    assert order.origin_quantity == SOLD_BTC
++    assert order.is_open()
++    assert orders_manager.get_open_orders(symbol=SYMBOL) == [order]
++
++
++async def test_gail_market_sell_is_returned_when_the_resync_fails(simulated_exchange_manager):
++    exchange_manager = simulated_exchange_manager
++
++    async def _exchange_fills_while_creating(**kwargs):
++        await _apply_exchange_balance(exchange_manager)
++        return _exchange_open_market_order(kwargs["side"], kwargs["quantity"])
++
++    async def _balance_endpoint_down(**_):
++        raise trading_errors.FailedRequest("balance endpoint unavailable")
++
++    with _live_exchange(
++        exchange_manager, _exchange_fills_while_creating, _balance_endpoint_down
++    ) as (create_order_mock, refresh_mock):
++        result = await trading_model._async_create_order_on_exchange(_gail_market_order("sell", SELL_USD))
++
++    # The exchange has the order: a failed resync must not turn it into a 500.
++    _assert_gail_reply(result, "sell", "SELL MARKET")
++    create_order_mock.assert_awaited_once()
++    refresh_mock.assert_awaited_once_with(force_manual_refresh=True)
++    # The portfolio keeps the last exchange balance, never a negative value.
++    left_btc = STARTING_BTC - SOLD_BTC
++    assert _holdings(exchange_manager, "BTC") == (left_btc, left_btc)
++    order = exchange_manager.exchange_personal_data.orders_manager.get_order(result["id"])
++    assert order.exchange_order_id == EXCHANGE_ORDER_ID
++    assert order.is_open()
++
++
++async def test_gail_market_sell_refused_by_the_exchange_still_fails(simulated_exchange_manager):
++    exchange_manager = simulated_exchange_manager
++
++    async def _exchange_refuses(**_):
++        return None
++
++    async def _unexpected_resync(**_):
++        raise AssertionError("no portfolio resync without an exchange order")
++
++    with _live_exchange(
++        exchange_manager, _exchange_refuses, _unexpected_resync
++    ) as (create_order_mock, refresh_mock), pytest.raises(
++        RuntimeError, match="OctoBot did not return the created Gail order"
++    ):
++        await trading_model._async_create_order_on_exchange(_gail_market_order("sell", SELL_USD))
++
++    create_order_mock.assert_awaited_once()
++    refresh_mock.assert_not_awaited()
++    assert _holdings(exchange_manager, "BTC") == (STARTING_BTC, STARTING_BTC)
++    assert exchange_manager.exchange_personal_data.orders_manager.get_open_orders() == []
++
++
++async def test_gail_market_sell_beyond_holdings_still_fails_without_an_exchange_order(simulated_exchange_manager):
++    exchange_manager = simulated_exchange_manager
++    # On the trader simulator nothing reaches an exchange: the same negative
++    # portfolio error is a genuine failure and must stay one.
++    with pytest.raises(RuntimeError, match="OctoBot did not return the created Gail order"):
++        await trading_model._async_create_order_on_exchange(_gail_market_order("sell", 100.0))
++
++    assert _holdings(exchange_manager, "BTC") == (STARTING_BTC, STARTING_BTC)
++    assert exchange_manager.exchange_personal_data.orders_manager.get_open_orders() == []
++    assert trading_api.get_trade_history(exchange_manager) == []
