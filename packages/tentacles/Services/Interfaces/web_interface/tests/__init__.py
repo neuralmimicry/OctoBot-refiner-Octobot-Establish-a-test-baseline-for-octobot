@@ -41,7 +41,10 @@ import tentacles.Services.Interfaces.web_interface as web_interface
 
 
 PASSWORD = "123"
-MAX_START_TIME = 5
+# Upper bound only: a server that is ready returns at once. The full suite runs
+# on loaded CI runners, where five seconds was too tight for a cold start.
+MAX_START_TIME = 30
+WEB_INTERFACE_READY_POLL_SECONDS = 0.05
 WEB_INTERFACE_TEST_THREAD_JOIN_TIMEOUT_SECONDS = 15
 NON_AUTH_ROUTES = ["/api/", "robots.txt"]
 
@@ -122,6 +125,14 @@ def _start_web_interface(interface):
     asyncio.run(interface.start())
 
 
+def _is_web_interface_listening(interface) -> bool:
+    # WebInterface.started is set before uvicorn binds its socket, so a request
+    # sent as soon as it flips can be refused. uvicorn.Server.started is only set
+    # once the listening socket exists.
+    uvicorn_server = interface.uvicorn_server
+    return bool(interface.started and uvicorn_server is not None and uvicorn_server.started)
+
+
 # use context manager instead of fixture to prevent pytest threads issues
 @contextlib.asynccontextmanager
 async def get_web_interface(
@@ -166,12 +177,16 @@ async def get_web_interface(
                 name="web-interface-test",
             )
             start_thread.start()
-            # ensure web interface had time to start or it can't be stopped at the moment
+            # wait until the server accepts connections: it can't be stopped before
+            # it has started, and requests sent earlier are refused
             launch_time = time.time()
-            while not web_interface_instance.started and time.time() - launch_time < MAX_START_TIME:
-                await asyncio.sleep(0.3)
-            if not web_interface_instance.started:
-                raise RuntimeError("Web interface did not start in time")
+            while (
+                not _is_web_interface_listening(web_interface_instance)
+                and time.time() - launch_time < MAX_START_TIME
+            ):
+                await asyncio.sleep(WEB_INTERFACE_READY_POLL_SECONDS)
+            if not _is_web_interface_listening(web_interface_instance):
+                raise RuntimeError("Web interface did not start listening in time")
             yield web_interface_instance
     finally:
         if web_interface_instance is not None:
