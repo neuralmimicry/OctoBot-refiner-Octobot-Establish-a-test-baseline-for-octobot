@@ -1,0 +1,413 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NeuralMimicry overlay <overlay@neuralmimicry.ai>
+Date: Fri, 4 Dec 2026 09:03:00 +0000
+Subject: [PATCH 53/53] test Gail orders accepted by the exchange but
+ unconfirmed
+
+Tag: tests
+Ansible task: none (test-only)
+
+Reproduces the 3 Dec 2026 SOL/USDT case: RestExchange.create_order with a
+fetch that fails after the create raises UnconfirmedOrderCreationError with
+the exchange order id and creates once; a fetch failure without an
+exchange id is unchanged. Through Gail's create path on the simulated
+exchange, an order the exchange accepted and then could not be fetched,
+parsed or registered is returned as accepted_unconfirmed with its exchange
+id and no price, and is submitted exactly once. An accepted order without
+an id and simulator failures stay 500. The HTTP route answers 202 for
+unconfirmed orders and 200 for confirmed ones.
+---
+ .../test_neuralmimicry_gail_order_replies.py  |  39 +++
+ ...st_neuralmimicry_gail_order_unconfirmed.py | 240 ++++++++++++++++++
+ .../test_rest_exchange_unconfirmed_order.py   |  88 +++++++
+ 3 files changed, 367 insertions(+)
+ create mode 100644 packages/tentacles/Services/Interfaces/web_interface/tests/test_neuralmimicry_gail_order_unconfirmed.py
+ create mode 100644 packages/trading/tests/exchanges/types/test_rest_exchange_unconfirmed_order.py
+
+diff --git a/packages/tentacles/Services/Interfaces/web_interface/tests/test_neuralmimicry_gail_order_replies.py b/packages/tentacles/Services/Interfaces/web_interface/tests/test_neuralmimicry_gail_order_replies.py
+index 7209c5d2026418cbd13c05e4da3deba275ba7d17..65d076cadfc799b822742290c92de2a284ca22d8 100644
+--- a/packages/tentacles/Services/Interfaces/web_interface/tests/test_neuralmimicry_gail_order_replies.py
++++ b/packages/tentacles/Services/Interfaces/web_interface/tests/test_neuralmimicry_gail_order_replies.py
+@@ -93,3 +93,42 @@ async def test_uncertain_order_failures_stay_500(monkeypatch):
+     assert status == 500
+     assert "OctoBot did not return the created Gail order" in text
+ 
++
++def _unconfirmed_reply():
++    return {
++        "id": "1385293520781557760",
++        "order_id": "1385293520781557760",
++        "exchange_order_id": "1385293520781557760",
++        "octobot_order_id": None,
++        "symbol": "SOL/USDT",
++        "side": "sell",
++        "exchange": "bitget",
++        "type": "SELL MARKET",
++        "amount": 0.2,
++        "price": None,
++        "status": "accepted_unconfirmed",
++        "confirmed": False,
++        "detail": "bitget accepted SOL/USDT order 1385293520781557760 but it could not be fetched",
++    }
++
++
++@pytest.mark.parametrize("action, body", [("create_order", ORDER), ("create_orders", [ORDER])])
++async def test_accepted_but_unconfirmed_order_is_a_202_with_its_identity(monkeypatch, action, body):
++    reply = _unconfirmed_reply()
++    monkeypatch.setattr(
++        web_interface_models, action, lambda _: reply if action == "create_order" else [reply]
++    )
++    status, text = await _post_order(action, body)
++
++    # 2xx with the order's id: Gail books it and never sends it again.
++    assert status == 202
++    assert json.loads(text) == (reply if action == "create_order" else [reply])
++
++
++async def test_confirmed_orders_stay_200(monkeypatch):
++    reply = {"id": "octobot-order-id", "order_id": "octobot-order-id", "status": "submitted"}
++    monkeypatch.setattr(web_interface_models, "create_order", lambda _: reply)
++    status, text = await _post_order("create_order", ORDER)
++
++    assert status == 200
++    assert json.loads(text) == reply
+diff --git a/packages/tentacles/Services/Interfaces/web_interface/tests/test_neuralmimicry_gail_order_unconfirmed.py b/packages/tentacles/Services/Interfaces/web_interface/tests/test_neuralmimicry_gail_order_unconfirmed.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..62409c3c0800356895a1b4bfb4746c8bc30ee687
+--- /dev/null
++++ b/packages/tentacles/Services/Interfaces/web_interface/tests/test_neuralmimicry_gail_order_unconfirmed.py
+@@ -0,0 +1,240 @@
++#  NeuralMimicry overlay regression test: a Gail order the exchange accepted
++#  is returned with its identity even when OctoBot cannot confirm it.
++#
++#  Production, 3 Dec 2026: bitget filled a SOL/USDT overlay exit, but the
++#  follow-up fetch_order got HTTP 403 (an IP block). That NetworkError became
++#  an HTTP 500, so Gail kept its intent lease and never booked the exit.
++#
++#  This library is free software; you can redistribute it and/or
++#  modify it under the terms of the GNU Lesser General Public
++#  License as published by the Free Software Foundation; either
++#  version 3.0 of the License, or (at your option) any later version.
++import contextlib
++import decimal
++import os
++import time
++from unittest import mock
++
++import pytest
++import pytest_asyncio
++
++import async_channel.util as channel_util
++import octobot_backtesting.api as backtesting_api
++import octobot_commons.constants as commons_constants
++import octobot_commons.tests.test_config as test_config
++import octobot_tentacles_manager.api as tentacles_manager_api
++import octobot_trading.api as trading_api
++import octobot_trading.enums as trading_enums
++import octobot_trading.errors as trading_errors
++import octobot_trading.exchange_channel as exchanges_channel
++import octobot_trading.exchanges as exchanges
++import octobot_trading.personal_data.orders.states.open_order_state as open_order_state
++
++import tentacles.Services.Interfaces.web_interface.models.trading as trading_model
++import tests.test_utils.config as test_utils_config
++import tests.test_utils.test_exchanges as test_exchanges
++
++
++pytestmark = pytest.mark.asyncio
++
++SYMBOL = "BTC/USDT"
++MARK_PRICE = decimal.Decimal("1000")
++STARTING_USDT = decimal.Decimal("2000")
++STARTING_BTC = decimal.Decimal("1")
++SELL_USD = 40.0
++SOLD_BTC = decimal.Decimal("0.04")
++EXCHANGE_ORDER_ID = "1385293520781557760"
++
++
++def _gail_market_order(side, amount_usd):
++    # The canonical body Gail posts to /api/orders?action=create_order
++    # (gail src/trading/octobot.rs): exchange by name, USD notional only.
++    return {
++        "exchange": "binance",
++        "symbol": SYMBOL,
++        "side": side,
++        "type": "market",
++        "order_type": "market",
++        "amount": amount_usd,
++        "amount_usd": amount_usd,
++        "price": None,
++    }
++
++
++def _exchange_created_order(side, quantity, exchange_order_id=EXCHANGE_ORDER_ID):
++    columns = trading_enums.ExchangeConstantsOrderColumns
++    return {
++        columns.ID.value: exchange_order_id,
++        columns.EXCHANGE_ID.value: exchange_order_id,
++        columns.SYMBOL.value: SYMBOL,
++        columns.TYPE.value: trading_enums.TradeOrderType.MARKET.value,
++        columns.SIDE.value: side.value,
++        columns.AMOUNT.value: float(quantity),
++        columns.FILLED.value: 0.0,
++        columns.PRICE.value: float(MARK_PRICE),
++        columns.STATUS.value: trading_enums.OrderStatus.OPEN.value,
++        columns.TIMESTAMP.value: time.time(),
++    }
++
++
++@pytest_asyncio.fixture
++async def simulated_exchange_manager(monkeypatch):
++    tentacles_manager_api.reload_tentacle_info()
++    config = test_config.load_test_config()
++    portfolio = config[commons_constants.CONFIG_SIMULATOR][commons_constants.CONFIG_STARTING_PORTFOLIO]
++    portfolio["USDT"] = float(STARTING_USDT)
++    portfolio["BTC"] = float(STARTING_BTC)
++    exchange_manager = test_exchanges.get_test_exchange_manager(config, "binance")
++    exchange_manager.tentacles_setup_config = test_utils_config.get_tentacles_setup_config()
++    exchange_manager.is_simulated = True
++    exchange_manager.is_backtesting = True
++    exchange_manager.use_cached_markets = False
++    backtesting = await backtesting_api.initialize_backtesting(
++        config,
++        exchange_ids=[exchange_manager.id],
++        matrix_id=None,
++        data_files=[os.path.join(test_config.TEST_CONFIG_FOLDER,
++                                 "AbstractExchangeHistoryCollector_1586017993.616272.data")])
++    exchange_manager.exchange = exchanges.ExchangeSimulator(exchange_manager.config, exchange_manager, backtesting)
++    try:
++        await exchange_manager.exchange.initialize()
++        for channel_type in (exchanges_channel.ExchangeChannel, exchanges_channel.TimeFrameExchangeChannel):
++            await channel_util.create_all_subclasses_channel(
++                channel_type, exchanges_channel.set_chan, exchange_manager=exchange_manager
++            )
++        trader = exchanges.TraderSimulator(config, exchange_manager)
++        await trader.initialize()
++        trading_api.force_set_mark_price(exchange_manager, SYMBOL, MARK_PRICE)
++        # The web interface resolves Gail's "exchange" name among the bot's exchange managers.
++        monkeypatch.setattr(trading_model.interfaces_util, "get_exchange_managers", lambda: [exchange_manager])
++        yield exchange_manager
++    finally:
++        exchange_manager.trader.simulate = True
++        for importer in backtesting_api.get_importers(exchange_manager.exchange.backtesting):
++            await backtesting_api.stop_importer(importer)
++        await exchange_manager.exchange.backtesting.stop()
++        await exchange_manager.stop()
++
++
++@contextlib.contextmanager
++def _live_exchange(exchange_manager, create_order):
++    # Send orders through the trader's real-exchange path (Trader._create_new_order
++    # with simulate False) against a stubbed exchange.
++    exchange_manager.trader.simulate = False
++    try:
++        with mock.patch.object(
++            exchange_manager.exchange, "create_order", mock.AsyncMock(side_effect=create_order)
++        ) as create_order_mock:
++            yield create_order_mock
++    finally:
++        exchange_manager.trader.simulate = True
++
++
++def _holdings(exchange_manager, currency):
++    asset = trading_api.get_portfolio_currency(exchange_manager, currency)
++    return asset.available, asset.total
++
++
++def _assert_unconfirmed_reply(result, octobot_order_id=None):
++    # Gail reads id/order_id and status and books an acknowledged order once:
++    # it records the exit and never sends this order again.
++    assert result["id"] == EXCHANGE_ORDER_ID
++    assert result["order_id"] == EXCHANGE_ORDER_ID
++    assert result["exchange_order_id"] == EXCHANGE_ORDER_ID
++    assert result["octobot_order_id"] == octobot_order_id
++    assert result["status"] == "accepted_unconfirmed"
++    assert result["confirmed"] is False
++    assert result["symbol"] == SYMBOL
++    assert result["side"] == "sell"
++    assert result["exchange"] == "binance"
++    assert result["type"] == "SELL MARKET"
++    assert result["amount"] == float(SOLD_BTC)
++    # no fill price is known: Gail must not record one
++    assert result["price"] is None
++    assert result["detail"]
++
++
++async def test_sell_accepted_then_not_fetched_returns_its_exchange_id(simulated_exchange_manager):
++    exchange_manager = simulated_exchange_manager
++
++    async def _created_then_fetch_forbidden(**kwargs):
++        # What RestExchange.create_order raises when fetch_order fails after the create.
++        created_order = {trading_enums.ExchangeConstantsOrderColumns.EXCHANGE_ID.value: EXCHANGE_ORDER_ID}
++        raise trading_errors.UnconfirmedOrderCreationError(
++            f"bitget accepted {SYMBOL} order {EXCHANGE_ORDER_ID} but it could not be fetched: "
++            f"NetworkError 403 Forbidden",
++            exchange_order_id=EXCHANGE_ORDER_ID,
++            created_order=created_order,
++        )
++
++    with _live_exchange(exchange_manager, _created_then_fetch_forbidden) as create_order_mock:
++        result = await trading_model._async_create_order_on_exchange(_gail_market_order("sell", SELL_USD))
++
++    _assert_unconfirmed_reply(result)
++    assert "403 Forbidden" in result["detail"]
++    create_order_mock.assert_awaited_once()
++    assert create_order_mock.await_args.kwargs["quantity"] == SOLD_BTC
++    # OctoBot did not register it: the next balance refresh shows the sale.
++    assert exchange_manager.exchange_personal_data.orders_manager.get_open_orders() == []
++    assert _holdings(exchange_manager, "BTC") == (STARTING_BTC, STARTING_BTC)
++
++
++async def test_sell_accepted_then_not_parsed_returns_its_exchange_id(simulated_exchange_manager):
++    exchange_manager = simulated_exchange_manager
++
++    async def _created(**kwargs):
++        return _exchange_created_order(kwargs["side"], kwargs["quantity"])
++
++    with _live_exchange(exchange_manager, _created) as create_order_mock, mock.patch.object(
++        exchange_manager.trader, "_create_order_instance_from_exchange",
++        mock.Mock(side_effect=KeyError("filled")),
++    ):
++        result = await trading_model._async_create_order_on_exchange(_gail_market_order("sell", SELL_USD))
++
++    _assert_unconfirmed_reply(result)
++    assert "KeyError" in result["detail"]
++    create_order_mock.assert_awaited_once()
++
++
++async def test_sell_accepted_then_not_registered_returns_its_exchange_id(simulated_exchange_manager):
++    exchange_manager = simulated_exchange_manager
++
++    async def _created(**kwargs):
++        return _exchange_created_order(kwargs["side"], kwargs["quantity"])
++
++    with _live_exchange(exchange_manager, _created) as create_order_mock, mock.patch.object(
++        open_order_state.OpenOrderState, "initialize_impl",
++        mock.AsyncMock(side_effect=trading_errors.PortfolioOperationError("lock failed")),
++    ):
++        result = await trading_model._async_create_order_on_exchange(_gail_market_order("sell", SELL_USD))
++
++    assert result["octobot_order_id"]
++    _assert_unconfirmed_reply(result, octobot_order_id=result["octobot_order_id"])
++    assert "PortfolioOperationError" in result["detail"]
++    create_order_mock.assert_awaited_once()
++
++
++async def test_accepted_order_without_exchange_id_stays_a_server_error(simulated_exchange_manager):
++    exchange_manager = simulated_exchange_manager
++
++    async def _created_without_id(**kwargs):
++        return _exchange_created_order(kwargs["side"], kwargs["quantity"], exchange_order_id=None)
++
++    with _live_exchange(exchange_manager, _created_without_id) as create_order_mock, mock.patch.object(
++        exchange_manager.trader, "_create_order_instance_from_exchange",
++        mock.Mock(side_effect=KeyError("filled")),
++    ), pytest.raises(RuntimeError, match="OctoBot did not return the created Gail order"):
++        await trading_model._async_create_order_on_exchange(_gail_market_order("sell", SELL_USD))
++
++    # Nothing identifies the order: uncertain, as before.
++    create_order_mock.assert_awaited_once()
++
++
++async def test_simulated_failures_are_never_reported_as_accepted(simulated_exchange_manager):
++    exchange_manager = simulated_exchange_manager
++    # On the trader simulator nothing reaches an exchange: a failure is a failure.
++    with pytest.raises(RuntimeError, match="OctoBot did not return the created Gail order"):
++        await trading_model._async_create_order_on_exchange(_gail_market_order("sell", 5000.0))
++
++    assert _holdings(exchange_manager, "BTC") == (STARTING_BTC, STARTING_BTC)
++    assert exchange_manager.exchange_personal_data.orders_manager.get_open_orders() == []
+diff --git a/packages/trading/tests/exchanges/types/test_rest_exchange_unconfirmed_order.py b/packages/trading/tests/exchanges/types/test_rest_exchange_unconfirmed_order.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..40b5bca9f3ba2d4f10cd881727728f9e9d5baae4
+--- /dev/null
++++ b/packages/trading/tests/exchanges/types/test_rest_exchange_unconfirmed_order.py
+@@ -0,0 +1,88 @@
++#  NeuralMimicry overlay test: an order the exchange accepted is never reported
++#  as a failed creation when only the follow-up fetch fails (bitget SOL/USDT
++#  sell, 3 Dec 2026: created, then fetch_order got HTTP 403).
++import decimal
++import functools
++import unittest.mock as mock
++
++import pytest
++
++import octobot_trading.enums as enums
++import octobot_trading.errors as errors
++import octobot_trading.exchanges.types.rest_exchange as rest_exchange_module
++
++
++pytestmark = pytest.mark.asyncio
++
++EXCHANGE_ORDER_ID = "1385293520781557760"
++
++
++def _exchange(created_order, verify_order):
++    exchange = mock.MagicMock()
++    exchange.exchange_manager.exchange_name = "bitget"
++    exchange.exchange_manager.is_future = False
++    exchange._order_operation = functools.partial(rest_exchange_module.RestExchange._order_operation, exchange)
++    exchange._create_order_with_retry = mock.AsyncMock(return_value=created_order)
++    exchange._verify_order = mock.AsyncMock(side_effect=verify_order)
++    return exchange
++
++
++def _bitget_creation_reply():
++    # bitget only returns the order ids on creation: OctoBot fetches the order.
++    columns = enums.ExchangeConstantsOrderColumns
++    return {columns.EXCHANGE_ID.value: EXCHANGE_ORDER_ID, columns.ID.value: EXCHANGE_ORDER_ID}
++
++
++async def _create_sell(exchange):
++    return await rest_exchange_module.RestExchange.create_order(
++        exchange, enums.TraderOrderType.SELL_MARKET, "SOL/USDT", decimal.Decimal("0.2"),
++        price=decimal.Decimal("140"), side=enums.TradeOrderSide.SELL,
++    )
++
++
++async def test_fetch_failure_after_creation_reports_the_accepted_order():
++    created_order = _bitget_creation_reply()
++    fetch_error = errors.NetworkError("bitget GET /api/v2/spot/trade/orderInfo 403 Forbidden")
++    exchange = _exchange(created_order, fetch_error)
++
++    with pytest.raises(errors.UnconfirmedOrderCreationError) as raised:
++        await _create_sell(exchange)
++
++    assert raised.value.exchange_order_id == EXCHANGE_ORDER_ID
++    assert raised.value.created_order is created_order
++    assert raised.value.order is None
++    assert raised.value.__cause__ is fetch_error
++    assert EXCHANGE_ORDER_ID in str(raised.value)
++    # created exactly once, never again
++    exchange._create_order_with_retry.assert_awaited_once()
++
++
++async def test_unexpected_fetch_error_after_creation_reports_the_accepted_order():
++    # Errors _order_operation would otherwise swallow as unexpected (returning no order).
++    exchange = _exchange(_bitget_creation_reply(), KeyError("price"))
++
++    with pytest.raises(errors.UnconfirmedOrderCreationError) as raised:
++        await _create_sell(exchange)
++
++    assert raised.value.exchange_order_id == EXCHANGE_ORDER_ID
++    exchange._create_order_with_retry.assert_awaited_once()
++
++
++async def test_fetch_failure_without_exchange_order_id_is_unchanged():
++    fetch_error = errors.NetworkError("bitget 403 Forbidden")
++    exchange = _exchange({enums.ExchangeConstantsOrderColumns.EXCHANGE_ID.value: None}, fetch_error)
++
++    with pytest.raises(errors.NetworkError) as raised:
++        await _create_sell(exchange)
++
++    assert raised.value is fetch_error
++
++
++async def test_verified_order_is_returned():
++    created_order = _bitget_creation_reply()
++    fetched_order = {**created_order, enums.ExchangeConstantsOrderColumns.STATUS.value: "closed"}
++    exchange = _exchange(created_order, None)
++    exchange._verify_order.return_value = fetched_order
++    exchange._verify_order.side_effect = None
++
++    assert await _create_sell(exchange) is fetched_order

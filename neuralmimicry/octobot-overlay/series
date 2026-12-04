@@ -55,3 +55,7 @@ patches/0046-gail-order-factory-decimal.patch build
 patches/0047-gail-order-create-test.patch tests
 patches/0048-gail-order-fill-race-portfolio-resync.patch build
 patches/0049-gail-order-fill-race-test.patch tests
+patches/0050-gail-order-exchange-minimum.patch build
+patches/0051-gail-order-exchange-minimum-test.patch tests
+patches/0052-gail-order-accepted-unconfirmed.patch build
+patches/0053-gail-order-accepted-unconfirmed-test.patch tests

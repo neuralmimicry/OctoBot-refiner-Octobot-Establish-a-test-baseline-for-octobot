@@ -1,0 +1,514 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NeuralMimicry overlay <overlay@neuralmimicry.ai>
+Date: Fri, 4 Dec 2026 09:01:00 +0000
+Subject: [PATCH 51/53] test Gail orders below the exchange minimum
+
+Tag: tests
+Ansible task: none (test-only)
+
+Reproduces the 4 Dec 2026 dust exit (about 2.5 USD of BNB against binance's
+5 USDT minimum notional) on the simulated exchange with binance-like
+market limits. A sell below the minimal cost and a buy below the minimal
+amount are refused with the 422 reply before the exchange is called; a
+quantity that rounds to zero keeps the message older Gail versions match;
+the exchange's own refusal (MissingMinimalExchangeTradeVolume) gets the
+same reply with checked_by "exchange"; other creation errors stay 500;
+orders at the minimum are still created; a refusal after an earlier order
+of a batch was created is not definite. RestExchange._order_operation maps
+binance NOTIONAL, MIN_NOTIONAL and LOT_SIZE and bitget 45110 refusals to
+MissingMinimalExchangeTradeVolume and leaves other errors as before. The
+HTTP route answers 422, 400 and 500 as documented.
+---
+ .../test_neuralmimicry_gail_order_minimum.py  | 301 ++++++++++++++++++
+ .../test_neuralmimicry_gail_order_replies.py  |  95 ++++++
+ .../test_rest_exchange_minimal_order_size.py  |  71 +++++
+ 3 files changed, 467 insertions(+)
+ create mode 100644 packages/tentacles/Services/Interfaces/web_interface/tests/test_neuralmimicry_gail_order_minimum.py
+ create mode 100644 packages/tentacles/Services/Interfaces/web_interface/tests/test_neuralmimicry_gail_order_replies.py
+ create mode 100644 packages/trading/tests/exchanges/types/test_rest_exchange_minimal_order_size.py
+
+diff --git a/packages/tentacles/Services/Interfaces/web_interface/tests/test_neuralmimicry_gail_order_minimum.py b/packages/tentacles/Services/Interfaces/web_interface/tests/test_neuralmimicry_gail_order_minimum.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..b1c8b156a873316e2817a6cb0d2a17dabf350ab9
+--- /dev/null
++++ b/packages/tentacles/Services/Interfaces/web_interface/tests/test_neuralmimicry_gail_order_minimum.py
+@@ -0,0 +1,301 @@
++#  NeuralMimicry overlay regression test: a Gail order below its market's
++#  minimal order size is refused definitively, before it reaches the exchange.
++#
++#  Production, 4 Dec 2026: Gail's regime overlay sold the last 0.005 BNB
++#  (about 2.5 USD) on binance, whose BNB/USDT minimum notional is 5 USDT. The
++#  exchange refused it ({"code":-1013,"msg":"Filter failure: NOTIONAL"}), the
++#  trader returned no order and Gail got an HTTP 500, treated it as an
++#  uncertain outcome and sent the same order again every 33 minutes.
++#
++#  This library is free software; you can redistribute it and/or
++#  modify it under the terms of the GNU Lesser General Public
++#  License as published by the Free Software Foundation; either
++#  version 3.0 of the License, or (at your option) any later version.
++import contextlib
++import decimal
++import os
++from unittest import mock
++
++import pytest
++import pytest_asyncio
++
++import async_channel.util as channel_util
++import octobot_backtesting.api as backtesting_api
++import octobot_commons.constants as commons_constants
++import octobot_commons.tests.test_config as test_config
++import octobot_tentacles_manager.api as tentacles_manager_api
++import octobot_trading.api as trading_api
++import octobot_trading.enums as trading_enums
++import octobot_trading.errors as trading_errors
++import octobot_trading.exchange_channel as exchanges_channel
++import octobot_trading.exchanges as exchanges
++
++import tentacles.Services.Interfaces.web_interface.errors as web_interface_errors
++import tentacles.Services.Interfaces.web_interface.models.trading as trading_model
++import tests.test_utils.config as test_utils_config
++import tests.test_utils.test_exchanges as test_exchanges
++
++
++pytestmark = pytest.mark.asyncio
++
++SYMBOL = "BTC/USDT"
++MARK_PRICE = decimal.Decimal("1000")
++STARTING_USDT = decimal.Decimal("2000")
++STARTING_BTC = decimal.Decimal("1")
++MIN_AMOUNT = 0.001
++MIN_COST = 5.0
++
++
++def _gail_market_order(side, amount_usd):
++    # The canonical body Gail posts to /api/orders?action=create_order
++    # (gail src/trading/octobot.rs): exchange by name, USD notional only.
++    return {
++        "exchange": "binance",
++        "symbol": SYMBOL,
++        "side": side,
++        "type": "market",
++        "order_type": "market",
++        "amount": amount_usd,
++        "amount_usd": amount_usd,
++        "price": None,
++    }
++
++
++def _market_status(min_amount=MIN_AMOUNT, min_cost=MIN_COST):
++    # A binance-like spot market: 4 amount decimals, a minimal quantity and a
++    # minimal notional (binance's NOTIONAL filter is ccxt's limits.cost.min).
++    columns = trading_enums.ExchangeConstantsMarketStatusColumns
++    return {
++        columns.PRECISION.value: {
++            columns.PRECISION_AMOUNT.value: 4,
++            columns.PRECISION_PRICE.value: 2,
++        },
++        columns.LIMITS.value: {
++            columns.LIMITS_AMOUNT.value: {
++                columns.LIMITS_AMOUNT_MIN.value: min_amount,
++                columns.LIMITS_AMOUNT_MAX.value: 9000.0,
++            },
++            columns.LIMITS_PRICE.value: {
++                columns.LIMITS_PRICE_MIN.value: 0.01,
++                columns.LIMITS_PRICE_MAX.value: 1000000.0,
++            },
++            columns.LIMITS_COST.value: {
++                columns.LIMITS_COST_MIN.value: min_cost,
++                columns.LIMITS_COST_MAX.value: 9000000.0,
++            },
++        },
++    }
++
++
++@pytest_asyncio.fixture
++async def simulated_exchange_manager(monkeypatch):
++    tentacles_manager_api.reload_tentacle_info()
++    config = test_config.load_test_config()
++    portfolio = config[commons_constants.CONFIG_SIMULATOR][commons_constants.CONFIG_STARTING_PORTFOLIO]
++    portfolio["USDT"] = float(STARTING_USDT)
++    portfolio["BTC"] = float(STARTING_BTC)
++    exchange_manager = test_exchanges.get_test_exchange_manager(config, "binance")
++    exchange_manager.tentacles_setup_config = test_utils_config.get_tentacles_setup_config()
++    exchange_manager.is_simulated = True
++    exchange_manager.is_backtesting = True
++    exchange_manager.use_cached_markets = False
++    backtesting = await backtesting_api.initialize_backtesting(
++        config,
++        exchange_ids=[exchange_manager.id],
++        matrix_id=None,
++        data_files=[os.path.join(test_config.TEST_CONFIG_FOLDER,
++                                 "AbstractExchangeHistoryCollector_1586017993.616272.data")])
++    exchange_manager.exchange = exchanges.ExchangeSimulator(exchange_manager.config, exchange_manager, backtesting)
++    try:
++        await exchange_manager.exchange.initialize()
++        for channel_type in (exchanges_channel.ExchangeChannel, exchanges_channel.TimeFrameExchangeChannel):
++            await channel_util.create_all_subclasses_channel(
++                channel_type, exchanges_channel.set_chan, exchange_manager=exchange_manager
++            )
++        trader = exchanges.TraderSimulator(config, exchange_manager)
++        await trader.initialize()
++        trading_api.force_set_mark_price(exchange_manager, SYMBOL, MARK_PRICE)
++        # The web interface resolves Gail's "exchange" name among the bot's exchange managers.
++        monkeypatch.setattr(trading_model.interfaces_util, "get_exchange_managers", lambda: [exchange_manager])
++        yield exchange_manager
++    finally:
++        exchange_manager.trader.simulate = True
++        for importer in backtesting_api.get_importers(exchange_manager.exchange.backtesting):
++            await backtesting_api.stop_importer(importer)
++        await exchange_manager.exchange.backtesting.stop()
++        await exchange_manager.stop()
++
++
++@contextlib.contextmanager
++def _market(exchange_manager, market_status):
++    with mock.patch.object(exchange_manager.exchange, "get_market_status", mock.Mock(return_value=market_status)):
++        yield
++
++
++@contextlib.contextmanager
++def _live_exchange(exchange_manager, create_order):
++    # Send orders through the trader's real-exchange path (Trader._create_new_order
++    # with simulate False) against a stubbed exchange.
++    exchange_manager.trader.simulate = False
++    try:
++        with mock.patch.object(
++            exchange_manager.exchange, "create_order", mock.AsyncMock(side_effect=create_order)
++        ) as create_order_mock:
++            yield create_order_mock
++    finally:
++        exchange_manager.trader.simulate = True
++
++
++def _holdings(exchange_manager, currency):
++    asset = trading_api.get_portfolio_currency(exchange_manager, currency)
++    return asset.available, asset.total
++
++
++def _assert_nothing_traded(exchange_manager):
++    assert _holdings(exchange_manager, "BTC") == (STARTING_BTC, STARTING_BTC)
++    assert _holdings(exchange_manager, "USDT") == (STARTING_USDT, STARTING_USDT)
++    assert exchange_manager.exchange_personal_data.orders_manager.get_open_orders() == []
++    assert trading_api.get_trade_history(exchange_manager) == []
++
++
++async def _refused(order_description):
++    with pytest.raises(web_interface_errors.GailOrderBelowExchangeMinimum) as refused:
++        await trading_model._async_create_order_on_exchange(order_description)
++    return refused.value
++
++
++async def test_sell_below_the_minimal_notional_is_refused_before_the_exchange(simulated_exchange_manager):
++    exchange_manager = simulated_exchange_manager
++
++    async def _unexpected_create(**_):
++        raise AssertionError("an order below the market minimum must not reach the exchange")
++
++    with _market(exchange_manager, _market_status()), _live_exchange(
++        exchange_manager, _unexpected_create
++    ) as create_order_mock:
++        # The production case: about 2.5 USD against a 5 USDT minimum notional.
++        refused = await _refused(_gail_market_order("sell", 2.5))
++
++    create_order_mock.assert_not_awaited()
++    # A ValueError, so callers that only know ValueError still answer 4xx.
++    assert isinstance(refused, ValueError)
++    assert refused.reply == {
++        "error": str(refused),
++        "reason": "below_exchange_minimum",
++        "checked_by": "octobot",
++        "exchange": "binance",
++        "symbol": SYMBOL,
++        "side": "sell",
++        "order_quantity": 0.0025,
++        "order_cost": 2.5,
++        "min_amount": MIN_AMOUNT,
++        "min_cost": MIN_COST,
++    }
++    _assert_nothing_traded(exchange_manager)
++
++
++async def test_buy_below_the_minimal_amount_is_refused(simulated_exchange_manager):
++    exchange_manager = simulated_exchange_manager
++    with _market(exchange_manager, _market_status(min_amount=0.01, min_cost=1.0)):
++        # 5 USD is above the 1 USDT minimum notional but 0.005 BTC is below the 0.01 BTC minimum.
++        refused = await _refused(_gail_market_order("buy", 5.0))
++
++    assert refused.reply["reason"] == "below_exchange_minimum"
++    assert refused.reply["checked_by"] == "octobot"
++    assert refused.reply["order_quantity"] == 0.005
++    assert refused.reply["min_amount"] == 0.01
++    assert refused.reply["min_cost"] == 1.0
++    _assert_nothing_traded(exchange_manager)
++
++
++async def test_quantity_rounded_to_zero_keeps_the_message_gail_matches(simulated_exchange_manager):
++    exchange_manager = simulated_exchange_manager
++    with _market(exchange_manager, _market_status()):
++        # 0.04 USD is 0.00004 BTC, which 4 amount decimals truncate to zero.
++        refused = await _refused(_gail_market_order("sell", 0.04))
++
++    # Gail versions without the reason field match this text.
++    assert str(refused) == f"Order quantity became non-positive after market adaptation for {SYMBOL}"
++    assert refused.reply["error"] == str(refused)
++    assert refused.reply["reason"] == "below_exchange_minimum"
++    assert refused.reply["order_quantity"] == 0.0
++    _assert_nothing_traded(exchange_manager)
++
++
++async def test_exchange_minimal_size_refusal_is_reported_as_below_minimum(simulated_exchange_manager):
++    exchange_manager = simulated_exchange_manager
++
++    async def _exchange_refuses_as_too_small(**_):
++        # What RestExchange raises for binance's -1013 Filter failure: NOTIONAL,
++        # for example when the cached limits were missing or out of date.
++        raise trading_errors.MissingMinimalExchangeTradeVolume(
++            'binance refused this BTC/USDT order as below the minimal order size: '
++            'binance {"code":-1013,"msg":"Filter failure: NOTIONAL"}'
++        )
++
++    # The cached limits do not show the minimum: only the exchange knows it.
++    with _market(exchange_manager, _market_status(min_cost=1.0)), _live_exchange(
++        exchange_manager, _exchange_refuses_as_too_small
++    ) as create_order_mock:
++        refused = await _refused(_gail_market_order("sell", 2.5))
++
++    create_order_mock.assert_awaited_once()
++    assert refused.reply["reason"] == "below_exchange_minimum"
++    assert refused.reply["checked_by"] == "exchange"
++    assert "Filter failure: NOTIONAL" in refused.reply["error"]
++    assert refused.reply["order_quantity"] == 0.0025
++    _assert_nothing_traded(exchange_manager)
++
++
++async def test_other_creation_errors_stay_uncertain_server_errors(simulated_exchange_manager):
++    exchange_manager = simulated_exchange_manager
++
++    async def _exchange_unreachable(**_):
++        raise trading_errors.NetworkError("binance create order timed out")
++
++    with _market(exchange_manager, _market_status()), _live_exchange(
++        exchange_manager, _exchange_unreachable
++    ) as create_order_mock, pytest.raises(
++        RuntimeError, match="OctoBot did not return the created Gail order"
++    ):
++        await trading_model._async_create_order_on_exchange(_gail_market_order("sell", 20.0))
++
++    # Never reported as a definite refusal: the exchange may have the order.
++    create_order_mock.assert_awaited_once()
++
++
++async def test_orders_at_or_above_the_minimum_are_created(simulated_exchange_manager):
++    exchange_manager = simulated_exchange_manager
++    with _market(exchange_manager, _market_status()):
++        result = await trading_model._async_create_order_on_exchange(_gail_market_order("sell", 5.0))
++
++    assert result["status"] == "submitted"
++    assert result["symbol"] == SYMBOL
++    assert _holdings(exchange_manager, "BTC")[1] == STARTING_BTC - decimal.Decimal("0.005")
++
++
++async def test_a_refusal_after_earlier_orders_of_a_batch_is_not_definite(monkeypatch):
++    refusal = web_interface_errors.GailOrderBelowExchangeMinimum("too small", {"reason": "below_exchange_minimum"})
++    replies = iter([{"id": "created-1", "status": "submitted"}, refusal])
++
++    def _create_order(_):
++        reply = next(replies)
++        if isinstance(reply, Exception):
++            raise reply
++        return reply
++
++    monkeypatch.setattr(trading_model, "create_order", _create_order)
++    # The first order exists: the batch must not be reported as refused.
++    with pytest.raises(RuntimeError, match="Created 1 of 2 orders, then: too small"):
++        trading_model.create_orders([_gail_market_order("sell", 10.0), _gail_market_order("sell", 1.0)])
++
++
++async def test_a_refusal_of_the_first_order_of_a_batch_is_definite(monkeypatch):
++    refusal = web_interface_errors.GailOrderBelowExchangeMinimum("too small", {"reason": "below_exchange_minimum"})
++
++    def _create_order(_):
++        raise refusal
++
++    monkeypatch.setattr(trading_model, "create_order", _create_order)
++    with pytest.raises(web_interface_errors.GailOrderBelowExchangeMinimum):
++        trading_model.create_orders([_gail_market_order("sell", 1.0)])
+diff --git a/packages/tentacles/Services/Interfaces/web_interface/tests/test_neuralmimicry_gail_order_replies.py b/packages/tentacles/Services/Interfaces/web_interface/tests/test_neuralmimicry_gail_order_replies.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..7209c5d2026418cbd13c05e4da3deba275ba7d17
+--- /dev/null
++++ b/packages/tentacles/Services/Interfaces/web_interface/tests/test_neuralmimicry_gail_order_replies.py
+@@ -0,0 +1,95 @@
++#  NeuralMimicry overlay tests for the HTTP status of Gail order replies on
++#  POST /api/orders: Gail retries only what the status says may be retried.
++#
++#  This library is free software; you can redistribute it and/or
++#  modify it under the terms of the GNU Lesser General Public
++#  License as published by the Free Software Foundation; either
++#  version 3.0 of the License, or (at your option) any later version.
++import json
++
++import pytest
++
++import octobot.enums
++import tentacles.Services.Interfaces.web_interface.errors as web_interface_errors
++import tentacles.Services.Interfaces.web_interface.models as web_interface_models
++import tentacles.Services.Interfaces.web_interface.tests as web_interface_tests
++try:
++    import tentacles.Services.Interfaces.web_interface.tests.distribution_tester as distribution_tester
++except ImportError:
++    # web interface test layout of upstream 3.0.0-beta3
++    import tentacles.Services.Interfaces.web_interface.tests.models.distributions.distribution_tester \
++        as distribution_tester  # type: ignore[no-redef]
++
++
++pytestmark = pytest.mark.asyncio
++
++DISTRIBUTION = octobot.enums.OctoBotDistribution.DEFAULT
++ORDER = {"exchange": "binance", "symbol": "BNB/USDT", "side": "sell", "amount_usd": 2.55}
++
++
++def _url(web_interface_instance, path):
++    return f"{distribution_tester.LOCAL_HOST_URL}{web_interface_instance.port}{path}"
++
++
++async def _post_order(action, body):
++    async with web_interface_tests.get_web_interface(False, DISTRIBUTION) as web_interface_instance:
++        async with distribution_tester._distribution_test_client_session() as session:
++            async with session.post(_url(web_interface_instance, f"/api/orders?action={action}"), json=body) as resp:
++                return resp.status, await resp.text()
++
++
++def _below_minimum_refusal():
++    return web_interface_errors.GailOrderBelowExchangeMinimum(
++        "Order of 0.005 BNB/USDT (cost 2.55) is below the minimal order size of binance",
++        {
++            "error": "Order of 0.005 BNB/USDT (cost 2.55) is below the minimal order size of binance",
++            "reason": "below_exchange_minimum",
++            "checked_by": "octobot",
++            "exchange": "binance",
++            "symbol": "BNB/USDT",
++            "side": "sell",
++            "order_quantity": 0.005,
++            "order_cost": 2.55,
++            "min_amount": 0.001,
++            "min_cost": 5.0,
++        },
++    )
++
++
++@pytest.mark.parametrize("action, body", [("create_order", ORDER), ("create_orders", [ORDER])])
++async def test_order_below_the_exchange_minimum_is_a_definite_422(monkeypatch, action, body):
++    refusal = _below_minimum_refusal()
++
++    def _refuse(_):
++        raise refusal
++
++    monkeypatch.setattr(web_interface_models, action, _refuse)
++    status, text = await _post_order(action, body)
++
++    # 4xx with a machine-readable reason: Gail must not retry this order unchanged.
++    assert status == 422
++    assert json.loads(text) == refusal.reply
++
++
++async def test_invalid_order_requests_stay_400(monkeypatch):
++    def _invalid(_):
++        raise ValueError("Unsupported order side: <missing>")
++
++    monkeypatch.setattr(web_interface_models, "create_order", _invalid)
++    status, text = await _post_order("create_order", {"exchange": "binance", "symbol": "BNB/USDT"})
++
++    assert status == 400
++    assert "Unsupported order side" in text
++
++
++async def test_uncertain_order_failures_stay_500(monkeypatch):
++    def _uncertain(_):
++        raise RuntimeError("OctoBot did not return the created Gail order")
++
++    monkeypatch.setattr(web_interface_models, "create_order", _uncertain)
++    status, text = await _post_order("create_order", ORDER)
++
++    # The exchange may have the order: Gail keeps its lease and never resends it at once.
++    assert status == 500
++    assert "OctoBot did not return the created Gail order" in text
++
+diff --git a/packages/trading/tests/exchanges/types/test_rest_exchange_minimal_order_size.py b/packages/trading/tests/exchanges/types/test_rest_exchange_minimal_order_size.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..b0b7e5904aa90cb23d0c09c4852ff2f5c4c22192
+--- /dev/null
++++ b/packages/trading/tests/exchanges/types/test_rest_exchange_minimal_order_size.py
+@@ -0,0 +1,71 @@
++#  NeuralMimicry overlay test: an exchange refusing an order as below the
++#  market's minimal order size is reported as MissingMinimalExchangeTradeVolume
++#  (binance -1013 Filter failure: NOTIONAL, 4 Dec 2026) instead of being
++#  swallowed as an unexpected error.
++import decimal
++import functools
++import unittest.mock as mock
++
++import ccxt.async_support as ccxt
++import pytest
++
++import octobot_trading.enums as enums
++import octobot_trading.errors as errors
++import octobot_trading.exchanges.types.rest_exchange as rest_exchange_module
++
++
++pytestmark = pytest.mark.asyncio
++
++QUANTITY = decimal.Decimal("0.005")
++PRICE = decimal.Decimal("509.661")
++
++
++def _exchange():
++    exchange = mock.MagicMock()
++    exchange.exchange_manager.exchange_name = "binance"
++    exchange._order_operation = functools.partial(rest_exchange_module.RestExchange._order_operation, exchange)
++    return exchange
++
++
++@pytest.mark.parametrize("error", [
++    ccxt.BadRequest('binance {"code":-1013,"msg":"Filter failure: NOTIONAL"}'),
++    ccxt.BadRequest('binance {"code":-1013,"msg":"Filter failure: MIN_NOTIONAL"}'),
++    ccxt.InvalidOrder(
++        'binance order amount should be evenly divisible by lot size '
++        '{"code":-1013,"msg":"Filter failure: LOT_SIZE"}'
++    ),
++    ccxt.InvalidOrder(
++        'bitget {"code":"45110","msg":"less than the minimum amount 5 USDT","requestTime":1669911118932,"data":null}'
++    ),
++])
++async def test_minimal_order_size_refusal_is_missing_minimal_exchange_trade_volume(error):
++    exchange = _exchange()
++    with pytest.raises(errors.MissingMinimalExchangeTradeVolume, match="below the minimal order size") as raised:
++        async with exchange._order_operation(
++            enums.TraderOrderType.SELL_MARKET, "BNB/USDT", QUANTITY, PRICE, None
++        ):
++            raise error
++
++    assert raised.value.__cause__ is error
++    assert str(error) in str(raised.value)
++    exchange.log_order_creation_error.assert_called_once_with(
++        error, enums.TraderOrderType.SELL_MARKET, "BNB/USDT", QUANTITY, PRICE, None
++    )
++    exchange.logger.exception.assert_not_called()
++
++
++@pytest.mark.parametrize("error", [
++    ccxt.BadRequest('binance {"code":-1100,"msg":"Illegal characters found in parameter \'symbol\'"}'),
++    ccxt.InvalidOrder('binance {"code":-1013,"msg":"Filter failure: PERCENT_PRICE_BY_SIDE"}'),
++    # not an order refusal, whatever its text
++    ccxt.ExchangeNotAvailable("binance GET https://api.binance.com 503 Filter failure: NOTIONAL"),
++])
++async def test_other_order_errors_are_handled_as_before(error):
++    exchange = _exchange()
++    async with exchange._order_operation(
++        enums.TraderOrderType.SELL_MARKET, "BNB/USDT", QUANTITY, PRICE, None
++    ):
++        raise error
++
++    # unchanged upstream behaviour: logged as unexpected and swallowed (the order is not created)
++    exchange.logger.exception.assert_called_once()
