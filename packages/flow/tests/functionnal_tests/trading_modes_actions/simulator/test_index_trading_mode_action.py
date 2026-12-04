@@ -345,7 +345,10 @@ async def test_simulator_index_init_from_empty_state(init_action: dict, emit_sig
         assert list(sorted(after_initial_rebalance_portfolio_content.keys())) == ["BTC", "ETH", "USDT"]
         assert 0 < after_initial_rebalance_portfolio_content["USDT"]["available"] < 5
         assert 0.1 < after_initial_rebalance_portfolio_content["ETH"]["available"] < 0.4
-        assert 0.001 < after_initial_rebalance_portfolio_content["BTC"]["available"] < 0.01
+        # The simulator prices with live market tickers: half of the 1000 USDT
+        # buys BTC, so the upper bound is a BTC price floor. 0.02 allows BTC down
+        # to ~25k USDT, like the BTC/SOL check in this file.
+        assert 0.001 < after_initial_rebalance_portfolio_content["BTC"]["available"] < 0.02
         logging.getLogger("test_update_simulated_basket_bot").info(f"after_execution_portfolio_content: {after_initial_rebalance_portfolio_content}")
 
         after_initial_rebalance_reference_account_portfolio_content = after_initial_rebalance_execution_dump["automation"][
@@ -355,7 +358,7 @@ async def test_simulator_index_init_from_empty_state(init_action: dict, emit_sig
         assert list(sorted(after_initial_rebalance_reference_account_portfolio_content.keys())) == ["BTC", "ETH", "USDT"]
         assert 0 < after_initial_rebalance_reference_account_portfolio_content["USDT"]["available"] < 5
         assert 0.1 < after_initial_rebalance_reference_account_portfolio_content["ETH"]["available"] < 0.4
-        assert 0.001 < after_initial_rebalance_reference_account_portfolio_content["BTC"]["available"] < 0.01
+        assert 0.001 < after_initial_rebalance_reference_account_portfolio_content["BTC"]["available"] < 0.02
 
         # 3. trigger again: nothing to do
         async with octobot_flow.jobs.AutomationJob(after_initial_rebalance_execution_dump, [], [], {}) as automation_job:
@@ -447,14 +450,14 @@ async def test_simulator_index_rebalance_after_index_content_switch_btc_eth_to_b
         assert list(sorted(after_btc_eth_portfolio.keys())) == ["BTC", "ETH", "USDT"]
         assert 0 < after_btc_eth_portfolio["USDT"]["available"] < 5
         assert 0.1 < after_btc_eth_portfolio["ETH"]["available"] < 0.4
-        assert 0.001 < after_btc_eth_portfolio["BTC"]["available"] < 0.01
+        assert 0.001 < after_btc_eth_portfolio["BTC"]["available"] < 0.02
         assert "SOL" not in after_btc_eth_portfolio
 
         after_btc_eth_reference_portfolio = after_btc_eth_execution_dump["automation"]["exchange_account_elements"]["portfolio"]["content"]
         assert list(sorted(after_btc_eth_reference_portfolio.keys())) == ["BTC", "ETH", "USDT"]
         assert 0 < after_btc_eth_reference_portfolio["USDT"]["available"] < 5
         assert 0.1 < after_btc_eth_reference_portfolio["ETH"]["available"] < 0.4
-        assert 0.001 < after_btc_eth_reference_portfolio["BTC"]["available"] < 0.01
+        assert 0.001 < after_btc_eth_reference_portfolio["BTC"]["available"] < 0.02
         assert "SOL" not in after_btc_eth_reference_portfolio
 
         one_hour = common_enums.TimeFramesMinutes[common_enums.TimeFrames.ONE_HOUR] * common_constants.MINUTE_TO_SECONDS
@@ -617,7 +620,7 @@ async def test_simulator_index_with_added_traded_pairs(init_action: dict, emit_s
         assert list(sorted(after_initial_rebalance_portfolio_content.keys())) == ["BTC", "ETH", "USDT"]
         assert 0 < after_initial_rebalance_portfolio_content["USDT"]["available"] < 5
         assert 0.1 < after_initial_rebalance_portfolio_content["ETH"]["available"] < 0.4
-        assert 0.001 < after_initial_rebalance_portfolio_content["BTC"]["available"] < 0.01
+        assert 0.001 < after_initial_rebalance_portfolio_content["BTC"]["available"] < 0.02
 
         after_initial_rebalance_reference_account_portfolio_content = after_initial_rebalance_execution_dump["automation"][
             "exchange_account_elements"
@@ -626,7 +629,7 @@ async def test_simulator_index_with_added_traded_pairs(init_action: dict, emit_s
         assert list(sorted(after_initial_rebalance_reference_account_portfolio_content.keys())) == ["BTC", "ETH", "USDT"]
         assert 0 < after_initial_rebalance_reference_account_portfolio_content["USDT"]["available"] < 5
         assert 0.1 < after_initial_rebalance_reference_account_portfolio_content["ETH"]["available"] < 0.4
-        assert 0.001 < after_initial_rebalance_reference_account_portfolio_content["BTC"]["available"] < 0.01
+        assert 0.001 < after_initial_rebalance_reference_account_portfolio_content["BTC"]["available"] < 0.02
 
         if emit_signals:
             assert insert_trading_signal_mock.await_count == 1
@@ -706,7 +709,7 @@ async def test_simulator_copy_index(
         assert list(sorted(after_initial_rebalance_portfolio_content.keys())) == ["BTC", "ETH", "USDT"]
         assert 0 < after_initial_rebalance_portfolio_content["USDT"]["available"] < 5
         assert 0.1 < after_initial_rebalance_portfolio_content["ETH"]["available"] < 0.4
-        assert 0.001 < after_initial_rebalance_portfolio_content["BTC"]["available"] < 0.01
+        assert 0.001 < after_initial_rebalance_portfolio_content["BTC"]["available"] < 0.02
         logging.getLogger("test_update_simulated_basket_bot").info(f"after_execution_portfolio_content: {after_initial_rebalance_portfolio_content}")
 
         after_initial_rebalance_reference_account_portfolio_content = after_initial_rebalance_execution_dump["automation"][
@@ -716,7 +719,7 @@ async def test_simulator_copy_index(
         assert list(sorted(after_initial_rebalance_reference_account_portfolio_content.keys())) == ["BTC", "ETH", "USDT"]
         assert 0 < after_initial_rebalance_reference_account_portfolio_content["USDT"]["available"] < 5
         assert 0.1 < after_initial_rebalance_reference_account_portfolio_content["ETH"]["available"] < 0.4
-        assert 0.001 < after_initial_rebalance_reference_account_portfolio_content["BTC"]["available"] < 0.01
+        assert 0.001 < after_initial_rebalance_reference_account_portfolio_content["BTC"]["available"] < 0.02
 
         # 3. trigger again: nothing to do
         async with octobot_flow.jobs.AutomationJob(after_initial_rebalance_execution_dump, [], [], {}) as automation_job:
