@@ -1,0 +1,355 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NeuralMimicry overlay <overlay@neuralmimicry.ai>
+Date: Fri, 4 Dec 2026 09:00:00 +0000
+Subject: [PATCH 50/53] refuse Gail orders below the exchange minimum
+ definitively
+
+Tag: build
+Ansible task: none (Gail order route and octobot_trading fix, like patches 0046 and 0048)
+
+Gail's regime overlay sold 0.005 BNB (about 2.5 USD) on binance, whose
+BNB/USDT minimum notional is 5 USDT (4 Dec 2026). The route adapted the
+quantity's precision but never checked the market's minimal amount or
+cost. Binance refused the order ({"code":-1013,"msg":"Filter failure:
+NOTIONAL"}), RestExchange._order_operation swallowed the BadRequest as an
+unexpected error, the trader returned None and Gail got an HTTP 500. Gail
+treats a 500 as uncertain, so it kept its intent lease and sent the same
+order again every 33 minutes.
+
+The Gail route now refuses an order whose adapted quantity is below the
+market's limits.amount.min, or whose cost is below limits.cost.min,
+before it reaches the exchange. It answers HTTP 422 with a JSON body:
+reason "below_exchange_minimum", checked_by "octobot", the order quantity
+and cost, and the market's min_amount and min_cost. A quantity that
+rounds to zero gets the same reply and keeps its old message, which Gail
+versions without the reason field already match.
+
+As a backstop, RestExchange._order_operation raises
+MissingMinimalExchangeTradeVolume for the exchange's own minimum-size
+refusals instead of swallowing them: binance Filter failure NOTIONAL,
+MIN_NOTIONAL and (MARKET_)LOT_SIZE, and bitget 45110 "less than the
+minimum amount". The descriptors are in
+constants.MINIMAL_ORDER_SIZE_EXCHANGE_ERRORS. The Gail route creates its
+order with raise_all_creation_error (new optional argument of
+octobot_trading.api.create_order, default False) and maps that error to
+the same 422 with checked_by "exchange". Other creation errors still
+answer 500. Trader.create_order does not forward the new error, so
+callers that do not raise all creation errors still get None, as before.
+
+create_orders no longer reports a batch as refused once an earlier order
+of the batch was created: that is now a 500.
+---
+ .../Interfaces/web_interface/api/trading.py   |   7 +
+ .../Interfaces/web_interface/constants.py     |   5 +
+ .../Interfaces/web_interface/errors.py        |  10 ++
+ .../web_interface/models/trading.py           | 131 +++++++++++++++---
+ .../trading/octobot_trading/api/orders.py     |   4 +-
+ packages/trading/octobot_trading/constants.py |  10 ++
+ .../exchanges/types/rest_exchange.py          |  10 ++
+ 7 files changed, 160 insertions(+), 17 deletions(-)
+
+diff --git a/packages/tentacles/Services/Interfaces/web_interface/api/trading.py b/packages/tentacles/Services/Interfaces/web_interface/api/trading.py
+index 330beab3bf8b85781a0dfc8ba4a51e13ec171eb5..159efc4ef8053e04395e1d4c1490ddd1f2cc9a43 100644
+--- a/packages/tentacles/Services/Interfaces/web_interface/api/trading.py
++++ b/packages/tentacles/Services/Interfaces/web_interface/api/trading.py
+@@ -20,6 +20,7 @@ import datetime
+ import octobot_services.interfaces.util as interfaces_util
+ import tentacles.Services.Interfaces.web_interface as web_interface
+ import tentacles.Services.Interfaces.web_interface.util as util
++import tentacles.Services.Interfaces.web_interface.errors as errors
+ import tentacles.Services.Interfaces.web_interface.login as login
+ import tentacles.Services.Interfaces.web_interface.models as models
+ import octobot_trading.api as trading_api
+@@ -154,6 +155,9 @@ def register(blueprint):
+             if action == "create_order":
+                 try:
+                     result = models.create_order(request_data)
++                except errors.GailOrderBelowExchangeMinimum as err:
++                    # the exchange did not and will not create this order: a definite refusal
++                    return flask.jsonify(err.reply), 422
+                 except ValueError as err:
+                     return util.get_rest_reply(str(err), 400)
+                 except RuntimeError as err:
+@@ -161,6 +165,9 @@ def register(blueprint):
+             elif action == "create_orders":
+                 try:
+                     result = models.create_orders(request_data)
++                except errors.GailOrderBelowExchangeMinimum as err:
++                    # the exchange did not and will not create this order: a definite refusal
++                    return flask.jsonify(err.reply), 422
+                 except ValueError as err:
+                     return util.get_rest_reply(str(err), 400)
+                 except RuntimeError as err:
+diff --git a/packages/tentacles/Services/Interfaces/web_interface/constants.py b/packages/tentacles/Services/Interfaces/web_interface/constants.py
+index 5c84ae853fa2249a81d82b8e293acf1b4e2de027..bba729394146bd1e9ee73242fd59a7575abf6e00 100644
+--- a/packages/tentacles/Services/Interfaces/web_interface/constants.py
++++ b/packages/tentacles/Services/Interfaces/web_interface/constants.py
+@@ -20,6 +20,11 @@
+ CURRENCIES_LIST_URL = "https://api.coingecko.com/api/v3/coins/markets?vs_currency=usd&order=market_cap_desc&per_page=250&page="
+ ALL_SYMBOLS_URL = "https://api.coingecko.com/api/v3/coins/list"
+ 
++# Gail order API (POST /api/orders?action=create_order) reply literals
++GAIL_ORDER_REJECTION_BELOW_EXCHANGE_MINIMUM = "below_exchange_minimum"
++GAIL_ORDER_CHECKED_BY_OCTOBOT = "octobot"
++GAIL_ORDER_CHECKED_BY_EXCHANGE = "exchange"
++
+ # config keys
+ CONFIG_WATCHED_SYMBOLS = "watched_symbols"
+ 
+diff --git a/packages/tentacles/Services/Interfaces/web_interface/errors.py b/packages/tentacles/Services/Interfaces/web_interface/errors.py
+index 9e90b7b40bdee358b3b31953da00cc2d7c1195a0..bda4a8c7441fe1be19427e413d4f179ef1cb30a2 100644
+--- a/packages/tentacles/Services/Interfaces/web_interface/errors.py
++++ b/packages/tentacles/Services/Interfaces/web_interface/errors.py
+@@ -22,3 +22,13 @@ class MissingExchangeId(Exception):
+     Raised when an exchange id is not existing in the current bot
+     """
+     pass
++
++
++class GailOrderBelowExchangeMinimum(ValueError):
++    """
++    Raised when a Gail order is below its market's minimal order amount or cost. The exchange did not create it
++    and would refuse the same order again, so callers must not retry it unchanged. reply is the API reply body.
++    """
++    def __init__(self, message: str, reply: dict):
++        super().__init__(message)
++        self.reply = reply
+diff --git a/packages/tentacles/Services/Interfaces/web_interface/models/trading.py b/packages/tentacles/Services/Interfaces/web_interface/models/trading.py
+index cec45359069c128e77ff5ea4f1ade67c6c57f925..675a229f0e30c461b78d71fd37bf3280850bb2a7 100644
+--- a/packages/tentacles/Services/Interfaces/web_interface/models/trading.py
++++ b/packages/tentacles/Services/Interfaces/web_interface/models/trading.py
+@@ -15,6 +15,7 @@
+ #  License along with this library.
+ import decimal
+ import time
++import typing
+ import sortedcontainers
+ 
+ import octobot_services.interfaces.util as interfaces_util
+@@ -29,6 +30,7 @@ import octobot_commons.timestamp_util as timestamp_util
+ import octobot_commons.time_frame_manager as time_frame_manager
+ import octobot_commons.pretty_printer as pretty_printer
+ import octobot_commons.symbols as commons_symbols
++import tentacles.Services.Interfaces.web_interface.constants as web_interface_constants
+ import tentacles.Services.Interfaces.web_interface.errors as errors
+ import tentacles.Services.Interfaces.web_interface.models.dashboard as dashboard
+ import tentacles.Services.Interfaces.web_interface.models.configuration as configuration
+@@ -445,6 +447,64 @@ def _positive_gail_order_decimal(value, field_name):
+     return parsed
+ 
+ 
++class GailOrderRejectionReply(typing.TypedDict):
++    """Body of the HTTP 422 a Gail order below its market's minimal order size gets."""
++    error: str
++    reason: str
++    checked_by: str
++    exchange: str
++    symbol: str
++    side: str
++    order_quantity: float
++    order_cost: float
++    min_amount: typing.Optional[float]
++    min_cost: typing.Optional[float]
++
++
++def _market_limit_decimal(value):
++    try:
++        parsed = decimal.Decimal(str(value))
++    except (decimal.InvalidOperation, TypeError, ValueError):
++        return None
++    return parsed if parsed.is_finite() and parsed > decimal.Decimal("0") else None
++
++
++def _gail_order_market_minimums(symbol_market):
++    """The market's minimal order amount and cost as positive Decimals, None when unknown."""
++    min_amount, _, min_cost, _, _, _ = trading_personal_data.get_min_max_amounts(symbol_market)
++    return _market_limit_decimal(min_amount), _market_limit_decimal(min_cost)
++
++
++def _is_below_gail_order_market_minimum(symbol_market, quantity, price):
++    min_amount, min_cost = _gail_order_market_minimums(symbol_market)
++    return (min_amount is not None and quantity < min_amount) \
++        or (min_cost is not None and quantity * price < min_cost)
++
++
++def _gail_order_below_exchange_minimum(
++    exchange_manager, symbol, side, quantity, price, symbol_market, checked_by, message
++) -> errors.GailOrderBelowExchangeMinimum:
++    min_amount, min_cost = _gail_order_market_minimums(symbol_market)
++    reply: GailOrderRejectionReply = {
++        "error": message,
++        "reason": web_interface_constants.GAIL_ORDER_REJECTION_BELOW_EXCHANGE_MINIMUM,
++        "checked_by": checked_by,
++        "exchange": trading_api.get_exchange_name(exchange_manager),
++        "symbol": symbol,
++        "side": side,
++        "order_quantity": float(quantity),
++        "order_cost": float(quantity * price),
++        "min_amount": None if min_amount is None else float(min_amount),
++        "min_cost": None if min_cost is None else float(min_cost),
++    }
++    logging.get_logger("TradingModel").warning(
++        f"Gail order refused, below the {reply['exchange']} minimal order size "
++        f"(checked by {checked_by}): {symbol} {side} quantity {quantity} cost {quantity * price} "
++        f"(minimum amount {min_amount}, minimum cost {min_cost}). {message}"
++    )
++    return errors.GailOrderBelowExchangeMinimum(message, reply)
++
++
+ async def _async_create_order_on_exchange(order_description):
+     if not isinstance(order_description, dict):
+         raise ValueError("Order description must be a JSON object")
+@@ -518,26 +578,54 @@ async def _async_create_order_on_exchange(order_description):
+         quantity,
+         truncate=True,
+     )
+-    if adapted_quantity <= decimal.Decimal("0"):
+-        raise ValueError(
+-            f"Order quantity became non-positive after market adaptation for {symbol}"
+-        )
+     adapted_price = trading_personal_data.decimal_adapt_price(
+         symbol_market,
+         price,
+         truncate=True,
+     )
+-    # Pass the adapted Decimals unchanged: Order arithmetic is Decimal only
+-    # and a float raises TypeError inside the trader.
+-    created_order = await trading_api.create_order(
+-        exchange_manager=exchange_manager,
+-        order_type=order_type,
+-        symbol=symbol,
+-        current_price=current_price,
+-        quantity=adapted_quantity,
+-        price=adapted_price,
+-        force_if_disabled=True,
+-    )
++    # Refuse an order below the market's minimal amount or cost before it reaches the exchange,
++    # which would refuse it every time (binance Filter failure: NOTIONAL, bitget 45110).
++    if adapted_quantity <= decimal.Decimal("0"):
++        # Gail matches this message: keep it.
++        raise _gail_order_below_exchange_minimum(
++            exchange_manager, symbol, side, adapted_quantity, adapted_price, symbol_market,
++            web_interface_constants.GAIL_ORDER_CHECKED_BY_OCTOBOT,
++            f"Order quantity became non-positive after market adaptation for {symbol}",
++        )
++    if _is_below_gail_order_market_minimum(symbol_market, adapted_quantity, adapted_price):
++        raise _gail_order_below_exchange_minimum(
++            exchange_manager, symbol, side, adapted_quantity, adapted_price, symbol_market,
++            web_interface_constants.GAIL_ORDER_CHECKED_BY_OCTOBOT,
++            f"Order of {adapted_quantity} {symbol} (cost {adapted_quantity * adapted_price}) is below the "
++            f"minimal order size of {trading_api.get_exchange_name(exchange_manager)}",
++        )
++    try:
++        # Pass the adapted Decimals unchanged: Order arithmetic is Decimal only
++        # and a float raises TypeError inside the trader.
++        created_order = await trading_api.create_order(
++            exchange_manager=exchange_manager,
++            order_type=order_type,
++            symbol=symbol,
++            current_price=current_price,
++            quantity=adapted_quantity,
++            price=adapted_price,
++            force_if_disabled=True,
++            raise_all_creation_error=True,
++        )
++    except trading_errors.MissingMinimalExchangeTradeVolume as err:
++        # The exchange refused the order as too small, so it was not created. Report the market's limits
++        # as they are now: the exchange reloads them after such a refusal.
++        raise _gail_order_below_exchange_minimum(
++            exchange_manager, symbol, side, adapted_quantity, adapted_price,
++            exchange_manager.exchange.get_market_status(symbol, with_fixer=False),
++            web_interface_constants.GAIL_ORDER_CHECKED_BY_EXCHANGE,
++            str(err),
++        ) from err
++    except Exception as err:
++        logging.get_logger("TradingModel").exception(
++            err, True, f"Error when creating Gail {symbol} {side} order: {err}"
++        )
++        raise RuntimeError("OctoBot did not return the created Gail order") from err
+     if created_order is None:
+         raise RuntimeError("OctoBot did not return the created Gail order")
+ 
+@@ -566,7 +654,18 @@ def create_orders(order_descriptions):
+         order_descriptions = order_descriptions.get("orders", [order_descriptions])
+     if not isinstance(order_descriptions, list) or not order_descriptions:
+         raise ValueError("Orders payload must be a non-empty array or object")
+-    return [create_order(order_description) for order_description in order_descriptions]
++    created_orders = []
++    for order_description in order_descriptions:
++        try:
++            created_orders.append(create_order(order_description))
++        except ValueError as err:
++            if created_orders:
++                # Earlier orders of this batch exist: never report the batch as refused.
++                raise RuntimeError(
++                    f"Created {len(created_orders)} of {len(order_descriptions)} orders, then: {err}"
++                ) from err
++            raise
++    return created_orders
+ 
+ 
+ def get_all_orders_data():
+diff --git a/packages/trading/octobot_trading/api/orders.py b/packages/trading/octobot_trading/api/orders.py
+index 456f62b93f9b277cd01d1db2ba83263eb6d96477..e8768c73b961df822b239159a5243cb18fa7bd57 100644
+--- a/packages/trading/octobot_trading/api/orders.py
++++ b/packages/trading/octobot_trading/api/orders.py
+@@ -40,7 +40,8 @@ async def create_order(exchange_manager,
+                        price: decimal.Decimal,
+                        wait_for_creation=True,
+                        creation_timeout=constants.INDIVIDUAL_ORDER_SYNC_TIMEOUT,
+-                       force_if_disabled=True
++                       force_if_disabled=True,
++                       raise_all_creation_error=False
+     ) -> personal_data.Order:
+     # Trader has no create_order_instance: orders are built by the order factory,
+     # whose prices and quantities are Decimals (floats break Order arithmetic).
+@@ -56,6 +57,7 @@ async def create_order(exchange_manager,
+         order,
+         wait_for_creation=wait_for_creation,
+         creation_timeout=creation_timeout,
++        raise_all_creation_error=raise_all_creation_error,
+         force_if_disabled=force_if_disabled
+     )
+ 
+diff --git a/packages/trading/octobot_trading/constants.py b/packages/trading/octobot_trading/constants.py
+index 16f6f46b97d1763595a49b2e0df1bf59f4001e98..ca51b5b700d31f16681ff752516f8cef44de1f5b 100644
+--- a/packages/trading/octobot_trading/constants.py
++++ b/packages/trading/octobot_trading/constants.py
+@@ -230,6 +230,16 @@ RETRIABLE_EXCHANGE_ERRORS_DESC: set[str] = set(os.getenv(
+         ':read ECONNRESET:read ETIMEDOUT'
+     )
+ ).split(":"))
++# Text of exchange errors refusing an order because it is below the market's minimal amount or cost: the exchange
++# did not create it. Matched by exchanges.is_error_on_this_type (lowercase, every identifier of one tuple).
++MINIMAL_ORDER_SIZE_EXCHANGE_ERRORS: list[tuple[str, ...]] = [
++    # binance {"code":-1013,"msg":"Filter failure: NOTIONAL"}, also MIN_NOTIONAL
++    ("filter failure", "notional"),
++    # binance {"code":-1013,"msg":"Filter failure: LOT_SIZE"}, also MARKET_LOT_SIZE
++    ("filter failure", "lot_size"),
++    # bitget {"code":"45110","msg":"less than the minimum amount 5 USDT"}
++    ("less than the minimum amount", ),
++]
+ USE_CCXT_SHARED_MARKETS_CACHE = os_util.parse_boolean_environment_var("USE_CCXT_SHARED_MARKETS_CACHE", "True")
+ 
+ EXCHANGE_CACHE_FOLDER = "exchange-cache"
+diff --git a/packages/trading/octobot_trading/exchanges/types/rest_exchange.py b/packages/trading/octobot_trading/exchanges/types/rest_exchange.py
+index 3f4730c8e88b128d84793a3482b1b2ccc702d76f..6746a1f8e2ebe9858415ae3b140ad6da02ffa1bc 100644
+--- a/packages/trading/octobot_trading/exchanges/types/rest_exchange.py
++++ b/packages/trading/octobot_trading/exchanges/types/rest_exchange.py
+@@ -339,6 +339,16 @@ class RestExchange(abstract_exchange.AbstractExchange):
+             # custom error: forward it
+             raise
+         except Exception as e:
++            if isinstance(e, (ccxt.InvalidOrder, ccxt.BadRequest)) and exchanges_util.is_error_on_this_type(
++                e, constants.MINIMAL_ORDER_SIZE_EXCHANGE_ERRORS
++            ):
++                # the exchange refused the order as too small: it was not created and the same order will
++                # always be refused, report it as such instead of an unexpected error
++                self.log_order_creation_error(e, order_type, symbol, quantity, price, stop_price)
++                raise errors.MissingMinimalExchangeTradeVolume(
++                    f"{self.exchange_manager.exchange_name} refused this {symbol} order as below the minimal "
++                    f"order size: {html_util.get_html_summary_if_relevant(e)}"
++                ) from e
+             if not self.is_market_open_for_order_type(symbol, order_type):
+                 raise errors.UnavailableOrderTypeForMarketError(
+                     f"Error when handling order {html_util.get_html_summary_if_relevant(e)}. "

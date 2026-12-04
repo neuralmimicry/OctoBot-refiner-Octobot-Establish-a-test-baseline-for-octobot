@@ -1,0 +1,324 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NeuralMimicry overlay <overlay@neuralmimicry.ai>
+Date: Fri, 4 Dec 2026 09:02:00 +0000
+Subject: [PATCH 52/53] return Gail orders the exchange accepted but OctoBot
+ could not confirm
+
+Tag: build
+Ansible task: none (Gail order route and octobot_trading fix, like patches 0046 and 0048)
+
+On 3 Dec 2026 bitget filled a SOL/USDT overlay exit, but the follow-up
+fetch_order got HTTP 403 (an IP block). The NetworkError escaped
+RestExchange.create_order, Trader.create_order forwarded it and the Gail
+route answered 500 for an order that existed. Gail kept its intent lease,
+which was correct as nothing was sent twice, but it never booked the exit.
+Patch 0048 covered a fill racing the funds lock, not a failure after the
+create succeeded.
+
+RestExchange.create_order now raises the new
+errors.UnconfirmedOrderCreationError when _verify_order fails (fetch or
+parse) after the exchange returned an order with an exchange id. The error
+carries the exchange order id and the creation reply. Without an exchange
+id the original error is raised as before. Trader._create_new_order raises
+the same error, with the local order when one was built, when building,
+initialising or waiting for an order the exchange accepted fails.
+Trader.create_order does not forward it: callers that do not raise all
+creation errors get None, as for other unexpected errors.
+
+The Gail route returns such an order with HTTP 202 instead of an error:
+id, order_id and exchange_order_id set to the exchange order id,
+octobot_order_id when known, status "accepted_unconfirmed", confirmed
+false, price null (no fill price is known) and the failure in detail.
+Gail treats any 2xx reply with an id as an acknowledged order: it releases
+its lease, books the order once and reconciles the holding from the
+portfolio, so it never sends this order again. The order is never retried
+or created a second time by OctoBot.
+---
+ .../Interfaces/web_interface/api/trading.py   |  9 ++
+ .../Interfaces/web_interface/constants.py     |  2 +
+ .../web_interface/models/trading.py           | 48 ++++++++++
+ packages/trading/octobot_trading/errors.py    | 14 +++
+ .../exchanges/traders/trader.py               | 92 +++++++++++++------
+ .../exchanges/types/rest_exchange.py          | 17 +++-
+ 6 files changed, 154 insertions(+), 28 deletions(-)
+
+diff --git a/packages/tentacles/Services/Interfaces/web_interface/api/trading.py b/packages/tentacles/Services/Interfaces/web_interface/api/trading.py
+index 159efc4ef8053e04395e1d4c1490ddd1f2cc9a43..980591648b83294d86df396cefd39a2b7814a5a5 100644
+--- a/packages/tentacles/Services/Interfaces/web_interface/api/trading.py
++++ b/packages/tentacles/Services/Interfaces/web_interface/api/trading.py
+@@ -20,6 +20,7 @@ import datetime
+ import octobot_services.interfaces.util as interfaces_util
+ import tentacles.Services.Interfaces.web_interface as web_interface
+ import tentacles.Services.Interfaces.web_interface.util as util
++import tentacles.Services.Interfaces.web_interface.constants as web_interface_constants
+ import tentacles.Services.Interfaces.web_interface.errors as errors
+ import tentacles.Services.Interfaces.web_interface.login as login
+ import tentacles.Services.Interfaces.web_interface.models as models
+@@ -162,6 +163,9 @@ def register(blueprint):
+                     return util.get_rest_reply(str(err), 400)
+                 except RuntimeError as err:
+                     return util.get_rest_reply(str(err), 500)
++                if result.get("status") == web_interface_constants.GAIL_ORDER_STATUS_ACCEPTED_UNCONFIRMED:
++                    # the exchange has the order but OctoBot could not confirm it
++                    return flask.jsonify(result), 202
+             elif action == "create_orders":
+                 try:
+                     result = models.create_orders(request_data)
+@@ -172,6 +176,11 @@ def register(blueprint):
+                     return util.get_rest_reply(str(err), 400)
+                 except RuntimeError as err:
+                     return util.get_rest_reply(str(err), 500)
++                if any(
++                    created.get("status") == web_interface_constants.GAIL_ORDER_STATUS_ACCEPTED_UNCONFIRMED
++                    for created in result
++                ):
++                    return flask.jsonify(result), 202
+             elif action == "cancel_order":
+                 if interfaces_util.cancel_orders([request_data]):
+                     result = "Order cancelled"
+diff --git a/packages/tentacles/Services/Interfaces/web_interface/constants.py b/packages/tentacles/Services/Interfaces/web_interface/constants.py
+index bba729394146bd1e9ee73242fd59a7575abf6e00..3f54830bac4a88101f0e510ab18731fd78c71a37 100644
+--- a/packages/tentacles/Services/Interfaces/web_interface/constants.py
++++ b/packages/tentacles/Services/Interfaces/web_interface/constants.py
+@@ -24,6 +24,8 @@ ALL_SYMBOLS_URL = "https://api.coingecko.com/api/v3/coins/list"
+ GAIL_ORDER_REJECTION_BELOW_EXCHANGE_MINIMUM = "below_exchange_minimum"
+ GAIL_ORDER_CHECKED_BY_OCTOBOT = "octobot"
+ GAIL_ORDER_CHECKED_BY_EXCHANGE = "exchange"
++# the exchange accepted the order (it has an exchange order id) but OctoBot could not confirm it
++GAIL_ORDER_STATUS_ACCEPTED_UNCONFIRMED = "accepted_unconfirmed"
+ 
+ # config keys
+ CONFIG_WATCHED_SYMBOLS = "watched_symbols"
+diff --git a/packages/tentacles/Services/Interfaces/web_interface/models/trading.py b/packages/tentacles/Services/Interfaces/web_interface/models/trading.py
+index 675a229f0e30c461b78d71fd37bf3280850bb2a7..62f53263d865cbf390f2fb413d413903bccd6e6f 100644
+--- a/packages/tentacles/Services/Interfaces/web_interface/models/trading.py
++++ b/packages/tentacles/Services/Interfaces/web_interface/models/trading.py
+@@ -481,6 +481,50 @@ def _is_below_gail_order_market_minimum(symbol_market, quantity, price):
+         or (min_cost is not None and quantity * price < min_cost)
+ 
+ 
++class GailUnconfirmedOrderReply(typing.TypedDict):
++    """Body of the HTTP 202 a Gail order the exchange accepted but OctoBot could not confirm gets."""
++    id: str
++    order_id: str
++    exchange_order_id: str
++    octobot_order_id: typing.Optional[str]
++    symbol: str
++    side: str
++    exchange: str
++    type: str
++    amount: float
++    price: None
++    status: str
++    confirmed: bool
++    detail: str
++
++
++def _unconfirmed_gail_order_reply(
++    err: trading_errors.UnconfirmedOrderCreationError, exchange_manager, symbol, side, order_type, quantity
++) -> GailUnconfirmedOrderReply:
++    # Identify the order by its exchange id: OctoBot may not track it. No fill price is known.
++    exchange_order_id = str(err.exchange_order_id)
++    reply: GailUnconfirmedOrderReply = {
++        "id": exchange_order_id,
++        "order_id": exchange_order_id,
++        "exchange_order_id": exchange_order_id,
++        "octobot_order_id": None if err.order is None else str(err.order.order_id),
++        "symbol": symbol,
++        "side": side,
++        "exchange": trading_api.get_exchange_name(exchange_manager),
++        "type": order_type.name.replace("_", " "),
++        "amount": float(quantity),
++        "price": None,
++        "status": web_interface_constants.GAIL_ORDER_STATUS_ACCEPTED_UNCONFIRMED,
++        "confirmed": False,
++        "detail": str(err),
++    }
++    logging.get_logger("TradingModel").warning(
++        f"Gail {symbol} {side} order {exchange_order_id} was accepted by {reply['exchange']} but OctoBot could "
++        f"not confirm it, returning it as {reply['status']}: {err}"
++    )
++    return reply
++
++
+ def _gail_order_below_exchange_minimum(
+     exchange_manager, symbol, side, quantity, price, symbol_market, checked_by, message
+ ) -> errors.GailOrderBelowExchangeMinimum:
+@@ -612,6 +656,10 @@ async def _async_create_order_on_exchange(order_description):
+             force_if_disabled=True,
+             raise_all_creation_error=True,
+         )
++    except trading_errors.UnconfirmedOrderCreationError as err:
++        # The exchange accepted the order but OctoBot could not fetch or register it: return its identity,
++        # never a failure, so that Gail books it and never sends it again.
++        return _unconfirmed_gail_order_reply(err, exchange_manager, symbol, side, order_type, adapted_quantity)
+     except trading_errors.MissingMinimalExchangeTradeVolume as err:
+         # The exchange refused the order as too small, so it was not created. Report the market's limits
+         # as they are now: the exchange reloads them after such a refusal.
+diff --git a/packages/trading/octobot_trading/errors.py b/packages/trading/octobot_trading/errors.py
+index d1728c9c8629c1bd489cf6e5861e5f97044b8507..3b1b9ccb1f77523f2edd5006c5d9fc3719c487f5 100644
+--- a/packages/trading/octobot_trading/errors.py
++++ b/packages/trading/octobot_trading/errors.py
+@@ -500,3 +500,17 @@ class StopTriggered(OctoBotTradingError):
+     """
+     Raised when a stop condition is triggered
+     """
++
++
++class UnconfirmedOrderCreationError(OctoBotExchangeError):
++    """
++    Raised when the exchange accepted an order (it returned the order's exchange id) but OctoBot failed to fetch,
++    parse or register it afterwards. The order exists on the exchange: never create it again.
++    exchange_order_id identifies it, created_order is the exchange's creation reply when available and order is
++    the local order when one was built.
++    """
++    def __init__(self, message, exchange_order_id=None, created_order=None, order=None):
++        super().__init__(message)
++        self.exchange_order_id = exchange_order_id
++        self.created_order = created_order
++        self.order = order
+diff --git a/packages/trading/octobot_trading/exchanges/traders/trader.py b/packages/trading/octobot_trading/exchanges/traders/trader.py
+index 077409bd37fcc509e67d0997246698172beb8c37..1f56d9bdd8849bf776541560c369077143a87257 100644
+--- a/packages/trading/octobot_trading/exchanges/traders/trader.py
++++ b/packages/trading/octobot_trading/exchanges/traders/trader.py
+@@ -430,34 +430,11 @@ class Trader(util.Initializable):
+             is_accepted_by_exchange = True
+             self.logger.debug(f"Successfully created order on {self.exchange_manager.exchange_name}: {logging.get_private_minimized_message_if_necessary(created_order)}")
+ 
+-            # get real order from exchange
+-            updated_order = order_factory.create_order_instance_from_raw(
+-                self, created_order, force_open_or_pending_creation=True, has_just_been_created=True
+-            )
++            try:
++                updated_order = self._create_order_instance_from_exchange(new_order, created_order)
++            except Exception as err:
++                raise self._unconfirmed_order_creation_error(err, created_order=created_order) from err
+             is_pending_creation = updated_order.status == enums.OrderStatus.PENDING_CREATION
+-
+-            # rebind local elements to new order instance
+-            if new_order.order_group:
+-                updated_order.add_to_order_group(new_order.order_group)
+-            updated_order.order_id = new_order.order_id
+-            updated_order.tag = new_order.tag
+-            updated_order.chained_orders = new_order.chained_orders
+-            for chained_order in new_order.chained_orders:
+-                chained_order.triggered_by = updated_order
+-            updated_order.triggered_by = new_order.triggered_by
+-            updated_order.has_been_bundled = new_order.has_been_bundled
+-            updated_order.exchange_creation_params = new_order.exchange_creation_params
+-            updated_order.is_waiting_for_chained_trigger = new_order.is_waiting_for_chained_trigger
+-            updated_order.associated_entry_ids = new_order.associated_entry_ids
+-            updated_order.update_with_triggering_order_fees = new_order.update_with_triggering_order_fees
+-            updated_order.trailing_profile = new_order.trailing_profile
+-            updated_order.cancel_policy = new_order.cancel_policy
+-            if new_order.active_trigger is not None:
+-                updated_order.use_active_trigger(order_util.create_order_price_trigger(
+-                    updated_order, new_order.active_trigger.trigger_price, new_order.active_trigger.trigger_above
+-                ))
+-            updated_order.is_in_active_inactive_transition = new_order.is_in_active_inactive_transition
+-
+             if is_pending_creation:
+                 # register order as pending order, it will then be added to live orders in order manager once open
+                 self.exchange_manager.exchange_personal_data.orders_manager.register_pending_creation_order(
+@@ -478,12 +455,73 @@ class Trader(util.Initializable):
+             if new_order.is_in_active_inactive_transition:
+                 # transition successful: new_order is now inactive
+                 await new_order.on_active_from_inactive()
++        except Exception as err:
++            if not is_accepted_by_exchange:
++                raise
++            # the exchange has this order: never report it as a failed creation
++            raise self._unconfirmed_order_creation_error(err, order=updated_order) from err
+         finally:
+             if updated_order.is_in_active_inactive_transition:
+                 # transition completed: never leave is_in_active_inactive_transition to True after transition
+                 updated_order.is_in_active_inactive_transition = False
+         return updated_order
+ 
++    def _create_order_instance_from_exchange(self, new_order, created_order):
++        """
++        :return: the order instance built from the exchange's created order, with new_order's local elements
++        """
++        # get real order from exchange
++        updated_order = order_factory.create_order_instance_from_raw(
++            self, created_order, force_open_or_pending_creation=True, has_just_been_created=True
++        )
++
++        # rebind local elements to new order instance
++        if new_order.order_group:
++            updated_order.add_to_order_group(new_order.order_group)
++        updated_order.order_id = new_order.order_id
++        updated_order.tag = new_order.tag
++        updated_order.chained_orders = new_order.chained_orders
++        for chained_order in new_order.chained_orders:
++            chained_order.triggered_by = updated_order
++        updated_order.triggered_by = new_order.triggered_by
++        updated_order.has_been_bundled = new_order.has_been_bundled
++        updated_order.exchange_creation_params = new_order.exchange_creation_params
++        updated_order.is_waiting_for_chained_trigger = new_order.is_waiting_for_chained_trigger
++        updated_order.associated_entry_ids = new_order.associated_entry_ids
++        updated_order.update_with_triggering_order_fees = new_order.update_with_triggering_order_fees
++        updated_order.trailing_profile = new_order.trailing_profile
++        updated_order.cancel_policy = new_order.cancel_policy
++        if new_order.active_trigger is not None:
++            updated_order.use_active_trigger(order_util.create_order_price_trigger(
++                updated_order, new_order.active_trigger.trigger_price, new_order.active_trigger.trigger_above
++            ))
++        updated_order.is_in_active_inactive_transition = new_order.is_in_active_inactive_transition
++        return updated_order
++
++    def _unconfirmed_order_creation_error(
++        self, err, created_order=None, order=None
++    ) -> errors.UnconfirmedOrderCreationError:
++        """
++        The exchange accepted an order that OctoBot then failed to parse or register: report the order's identity
++        instead of a failed creation. Raises err again when the order can't be identified.
++        """
++        exchange_order_id = order.exchange_order_id if order is not None \
++            else created_order.get(enums.ExchangeConstantsOrderColumns.EXCHANGE_ID.value)
++        if not exchange_order_id:
++            raise err
++        self.logger.exception(
++            err, True,
++            f"{self.exchange_manager.exchange_name} accepted order {exchange_order_id} but OctoBot failed to register "
++            f"it: {err.__class__.__name__} {err}. It must not be created again."
++        )
++        return errors.UnconfirmedOrderCreationError(
++            f"{self.exchange_manager.exchange_name} accepted order {exchange_order_id} but OctoBot failed to "
++            f"register it: {err.__class__.__name__} {err}",
++            exchange_order_id=exchange_order_id,
++            created_order=created_order,
++            order=order,
++        )
++
+     async def _complete_open_order_init_after_portfolio_refresh(
+         self, order, err: errors.PortfolioNegativeValueError
+     ):
+diff --git a/packages/trading/octobot_trading/exchanges/types/rest_exchange.py b/packages/trading/octobot_trading/exchanges/types/rest_exchange.py
+index 6746a1f8e2ebe9858415ae3b140ad6da02ffa1bc..5aa65521b6d97a80ea7292f22d593b57376522a9 100644
+--- a/packages/trading/octobot_trading/exchanges/types/rest_exchange.py
++++ b/packages/trading/octobot_trading/exchanges/types/rest_exchange.py
+@@ -245,7 +245,22 @@ class RestExchange(abstract_exchange.AbstractExchange):
+                     stop_price=stop_price, side=side, current_price=current_price,
+                     reduce_only=reduce_only, params=params)
+                 self.logger.debug(f"Created order: {logging.get_private_minimized_message_if_necessary(created_order)}")
+-                return await self._verify_order(created_order, order_type, symbol, price, quantity, side)
++                try:
++                    return await self._verify_order(created_order, order_type, symbol, price, quantity, side)
++                except Exception as err:
++                    exchange_order_id = created_order.get(ecoc.EXCHANGE_ID.value) \
++                        if isinstance(created_order, dict) else None
++                    if not exchange_order_id:
++                        raise
++                    # The exchange accepted this order: a failed follow-up fetch must not report it as failed
++                    # (the caller could create it again).
++                    raise errors.UnconfirmedOrderCreationError(
++                        f"{self.exchange_manager.exchange_name} accepted {symbol} order {exchange_order_id} but "
++                        f"it could not be fetched: {err.__class__.__name__} "
++                        f"{html_util.get_html_summary_if_relevant(err)}",
++                        exchange_order_id=exchange_order_id,
++                        created_order=created_order,
++                    ) from err
+         return None
+ 
+     async def edit_order(self, exchange_order_id: str, order_type: enums.TraderOrderType, symbol: str,
