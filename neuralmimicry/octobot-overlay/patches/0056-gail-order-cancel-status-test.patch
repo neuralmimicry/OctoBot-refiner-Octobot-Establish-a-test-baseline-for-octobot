@@ -1,0 +1,853 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NeuralMimicry overlay <overlay@neuralmimicry.ai>
+Date: Sat, 5 Dec 2026 11:01:00 +0000
+Subject: [PATCH 56/56] test Gail order cancel, status and post-only
+
+Tag: tests
+Ansible task: none (test-only)
+
+On the simulated exchange: a resting buy limit's status is open with its
+price, amount and exchange id, and the exchange id finds it too; a
+partial fill shows in filled, remaining, average and cost; a filled
+market order's status comes from its trade, by OctoBot or exchange
+id; create replies carry the exchange order id. Cancelling the resting order
+by OctoBot or exchange id frees its funds, its status becomes cancelled
+and a second cancel finds nothing to cancel; a filled or unknown order
+finds nothing to cancel. The trader's outcomes map to not_found (filled,
+closed, gone from the exchange), cancel_failed (open after an exchange or
+OctoBot failure) and cancel_pending (a pending cancel, not requested
+twice). A bot loop timeout is cancel_failed with an unknown state.
+Accepted and malformed request bodies are parsed as documented. A
+post-only limit order carries {"postOnly": true} to the exchange; one the
+exchange refuses as taking liquidity is a 422 refusal, and the same
+refusal without post_only stays 500; invalid post_only requests are 400.
+
+Through the HTTP route, with a faked bot behind the real request parsing
+and bot-loop hop: every accepted cancel body, the 200/202/404/500
+statuses, list results, 400 for malformed cancel and get_order requests
+(nothing cancelled or read), get_order by POST and GET with 200 and 404,
+the unchanged open orders list, and the 422 of a post-only order that
+would take.
+---
+ .../test_neuralmimicry_gail_order_cancel.py   | 534 ++++++++++++++++++
+ ...neuralmimicry_gail_order_cancel_replies.py | 270 +++++++++
+ 2 files changed, 804 insertions(+)
+ create mode 100644 packages/tentacles/Services/Interfaces/web_interface/tests/test_neuralmimicry_gail_order_cancel.py
+ create mode 100644 packages/tentacles/Services/Interfaces/web_interface/tests/test_neuralmimicry_gail_order_cancel_replies.py
+
+diff --git a/packages/tentacles/Services/Interfaces/web_interface/tests/test_neuralmimicry_gail_order_cancel.py b/packages/tentacles/Services/Interfaces/web_interface/tests/test_neuralmimicry_gail_order_cancel.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..78646d01eadf243e6f319d18fd3e2cf044d97ab6
+--- /dev/null
++++ b/packages/tentacles/Services/Interfaces/web_interface/tests/test_neuralmimicry_gail_order_cancel.py
+@@ -0,0 +1,534 @@
++#  NeuralMimicry overlay regression test: Gail cancels and reads back resting
++#  limit orders by id, and can place them post-only.
++#
++#  Gail's cancel_order sent {"id": "<order id>"}, which the route passed on as
++#  if it were the id itself, so every Gail cancel answered HTTP 500. Gail now
++#  keeps resting limit orders (a maker grid) and needs cancel, an order's
++#  status and post-only limits.
++#
++#  This library is free software; you can redistribute it and/or
++#  modify it under the terms of the GNU Lesser General Public
++#  License as published by the Free Software Foundation; either
++#  version 3.0 of the License, or (at your option) any later version.
++import asyncio
++import contextlib
++import decimal
++import os
++from unittest import mock
++
++import pytest
++import pytest_asyncio
++
++import async_channel.util as channel_util
++import octobot_backtesting.api as backtesting_api
++import octobot_commons.constants as commons_constants
++import octobot_commons.tests.test_config as test_config
++import octobot_tentacles_manager.api as tentacles_manager_api
++import octobot_trading.api as trading_api
++import octobot_trading.enums as trading_enums
++import octobot_trading.errors as trading_errors
++import octobot_trading.exchange_channel as exchanges_channel
++import octobot_trading.exchanges as exchanges
++
++import tentacles.Services.Interfaces.web_interface.errors as web_interface_errors
++import tentacles.Services.Interfaces.web_interface.models.trading as trading_model
++import tests.test_utils.config as test_utils_config
++import tests.test_utils.test_exchanges as test_exchanges
++
++
++pytestmark = pytest.mark.asyncio
++
++SYMBOL = "BTC/USDT"
++MARK_PRICE = decimal.Decimal("1000")
++STARTING_USDT = decimal.Decimal("2000")
++STARTING_BTC = decimal.Decimal("1")
++# a maker buy below the market: it rests on the book
++BUY_PRICE = decimal.Decimal("900")
++BUY_QUANTITY = decimal.Decimal("0.05")
++
++
++def _gail_limit_order(side, quantity, price, **extra):
++    return {
++        "exchange": "binance",
++        "symbol": SYMBOL,
++        "side": side,
++        "type": "limit",
++        "order_type": "limit",
++        "quantity": float(quantity),
++        "price": None if price is None else float(price),
++        **extra,
++    }
++
++
++def _gail_market_order(side, amount_usd):
++    # The canonical body Gail posts to /api/orders?action=create_order
++    # (gail src/trading/octobot.rs): exchange by name, USD notional only.
++    return {
++        "exchange": "binance",
++        "symbol": SYMBOL,
++        "side": side,
++        "type": "market",
++        "order_type": "market",
++        "amount": amount_usd,
++        "amount_usd": amount_usd,
++        "price": None,
++    }
++
++
++@pytest_asyncio.fixture
++async def simulated_exchange_manager(monkeypatch):
++    tentacles_manager_api.reload_tentacle_info()
++    config = test_config.load_test_config()
++    portfolio = config[commons_constants.CONFIG_SIMULATOR][commons_constants.CONFIG_STARTING_PORTFOLIO]
++    portfolio["USDT"] = float(STARTING_USDT)
++    portfolio["BTC"] = float(STARTING_BTC)
++    exchange_manager = test_exchanges.get_test_exchange_manager(config, "binance")
++    exchange_manager.tentacles_setup_config = test_utils_config.get_tentacles_setup_config()
++    exchange_manager.is_simulated = True
++    exchange_manager.is_backtesting = True
++    exchange_manager.use_cached_markets = False
++    backtesting = await backtesting_api.initialize_backtesting(
++        config,
++        exchange_ids=[exchange_manager.id],
++        matrix_id=None,
++        data_files=[os.path.join(test_config.TEST_CONFIG_FOLDER,
++                                 "AbstractExchangeHistoryCollector_1586017993.616272.data")])
++    exchange_manager.exchange = exchanges.ExchangeSimulator(exchange_manager.config, exchange_manager, backtesting)
++    try:
++        await exchange_manager.exchange.initialize()
++        for channel_type in (exchanges_channel.ExchangeChannel, exchanges_channel.TimeFrameExchangeChannel):
++            await channel_util.create_all_subclasses_channel(
++                channel_type, exchanges_channel.set_chan, exchange_manager=exchange_manager
++            )
++        trader = exchanges.TraderSimulator(config, exchange_manager)
++        await trader.initialize()
++        trading_api.force_set_mark_price(exchange_manager, SYMBOL, MARK_PRICE)
++        # The web interface finds Gail's orders among the bot's exchange managers.
++        monkeypatch.setattr(trading_model.interfaces_util, "get_exchange_managers", lambda: [exchange_manager])
++        yield exchange_manager
++    finally:
++        exchange_manager.trader.simulate = True
++        for importer in backtesting_api.get_importers(exchange_manager.exchange.backtesting):
++            await backtesting_api.stop_importer(importer)
++        await exchange_manager.exchange.backtesting.stop()
++        await exchange_manager.stop()
++
++
++@contextlib.contextmanager
++def _live_exchange(exchange_manager, create_order):
++    # Send orders through the trader's real-exchange path (Trader._create_new_order
++    # with simulate False) against a stubbed exchange.
++    exchange_manager.trader.simulate = False
++    try:
++        with mock.patch.object(
++            exchange_manager.exchange, "create_order", mock.AsyncMock(side_effect=create_order)
++        ) as create_order_mock:
++            yield create_order_mock
++    finally:
++        exchange_manager.trader.simulate = True
++
++
++def _holdings(exchange_manager, currency):
++    asset = trading_api.get_portfolio_currency(exchange_manager, currency)
++    return asset.available, asset.total
++
++
++def _open_order(exchange_manager, order_id):
++    return exchange_manager.exchange_personal_data.orders_manager.get_order(order_id)
++
++
++async def _resting_buy(exchange_manager, **extra):
++    created = await trading_model._async_create_order_on_exchange(
++        _gail_limit_order("buy", BUY_QUANTITY, BUY_PRICE, **extra)
++    )
++    assert created["type"] == "BUY LIMIT"
++    # Gail stores order_id; the exchange's id finds the order too
++    assert created["exchange_order_id"] == _open_order(exchange_manager, created["id"]).exchange_order_id
++    # the quote notional stays locked while the order rests
++    assert _holdings(exchange_manager, "USDT") == (STARTING_USDT - BUY_QUANTITY * BUY_PRICE, STARTING_USDT)
++    return created["id"]
++
++
++def _expected_cancel_reply(order_id, order, status, order_status, detail=mock.ANY, cancelled=False):
++    return {
++        "id": order_id,
++        "status": status,
++        "cancelled": cancelled,
++        "order_status": order_status,
++        "order_id": order.order_id,
++        "exchange_order_id": order.exchange_order_id,
++        "exchange": "binance",
++        "symbol": SYMBOL,
++        "detail": detail,
++    }
++
++
++# --- request bodies ---------------------------------------------------------------------------------------------
++
++@pytest.mark.parametrize("body, expected", [
++    ({"id": "order-1"}, (["order-1"], False)),
++    ({"order_id": "order-1"}, (["order-1"], False)),
++    ({"exchange_order_id": "1385293520781557760"}, (["1385293520781557760"], False)),
++    # Gail sends "id"; it wins over the other keys
++    ({"id": "order-1", "order_id": "order-2"}, (["order-1"], False)),
++    ({"id": "", "order_id": "order-2"}, (["order-2"], False)),
++    ("order-1", (["order-1"], False)),
++    (" order-1 ", (["order-1"], False)),
++    (1385293520781557760, (["1385293520781557760"], False)),
++    (["order-1", {"order_id": "order-2"}, {"id": "order-3"}], (["order-1", "order-2", "order-3"], True)),
++])
++async def test_order_ids_of_accepted_request_bodies(body, expected):
++    assert trading_model.parse_gail_order_ids(body) == expected
++
++
++@pytest.mark.parametrize("body", [
++    None, {}, {"id": ""}, {"id": "  "}, {"id": None}, {"id": True}, {"id": 1.5}, {"id": ["order-1"]},
++    {"symbol": SYMBOL}, "", [], ["order-1", {"symbol": SYMBOL}], [None], True,
++])
++async def test_malformed_request_bodies_are_refused(body):
++    with pytest.raises(web_interface_errors.GailOrderRequestError) as refused:
++        trading_model.parse_gail_order_ids(body)
++    # the route answers ValueError as HTTP 400
++    assert isinstance(refused.value, ValueError)
++
++
++async def test_cancel_runs_each_id_in_the_bot_loop(monkeypatch):
++    def _bot_loop(coroutine, **_):
++        # the id _async_cancel_gail_order was called with: this fake bot loop never runs it
++        order_id = coroutine.cr_frame.f_locals["order_id"]
++        coroutine.close()
++        if order_id == "slow":
++            # what run_in_bot_main_loop raises once the bot loop took too long
++            raise asyncio.TimeoutError()
++        return {"id": order_id, "status": "cancelled"}
++
++    monkeypatch.setattr(trading_model.interfaces_util, "run_in_bot_main_loop", _bot_loop)
++
++    assert trading_model.cancel_gail_orders({"id": "order-1"}) == {"id": "order-1", "status": "cancelled"}
++    assert trading_model.cancel_gail_orders(["order-1", {"order_id": "order-2"}]) == [
++        {"id": "order-1", "status": "cancelled"}, {"id": "order-2", "status": "cancelled"},
++    ]
++    # the bot may still cancel it: its outcome is unknown, never "not found"
++    assert trading_model.cancel_gail_orders(["order-1", "slow"])[1] == {
++        "id": "slow",
++        "status": "cancel_failed",
++        "cancelled": False,
++        "order_status": "unknown",
++        "order_id": None,
++        "exchange_order_id": None,
++        "exchange": None,
++        "symbol": None,
++        "detail": "Cancelling this order timed out, its state is unknown: check it with get_order",
++    }
++
++
++async def test_get_order_takes_a_single_id(monkeypatch):
++    bot_loop = mock.Mock()
++    monkeypatch.setattr(trading_model.interfaces_util, "run_in_bot_main_loop", bot_loop)
++
++    with pytest.raises(web_interface_errors.GailOrderRequestError, match="single order id"):
++        trading_model.get_gail_order(["order-1", "order-2"])
++    bot_loop.assert_not_called()
++
++
++# --- get_order --------------------------------------------------------------------------------------------------
++
++async def test_status_of_a_resting_limit_order(simulated_exchange_manager):
++    exchange_manager = simulated_exchange_manager
++    order_id = await _resting_buy(exchange_manager)
++    order = _open_order(exchange_manager, order_id)
++
++    reply = await trading_model._async_get_gail_order(order_id)
++
++    assert reply == {
++        "id": order_id,
++        "order_id": order_id,
++        "exchange_order_id": order.exchange_order_id,
++        "exchange": "binance",
++        "symbol": SYMBOL,
++        "side": "buy",
++        "type": "limit",
++        "status": "open",
++        "octobot_status": "open",
++        "price": float(BUY_PRICE),
++        "amount": float(BUY_QUANTITY),
++        "filled": 0.0,
++        "remaining": float(BUY_QUANTITY),
++        "average": None,
++        "cost": 0.0,
++        # unix seconds, None while unknown (the backtesting clock of this exchange is still at 0)
++        "timestamp": float(order.creation_time) if order.creation_time else None,
++    }
++    # the exchange's id finds the same order
++    assert order.exchange_order_id and order.exchange_order_id != order_id
++    by_exchange_id = await trading_model._async_get_gail_order(order.exchange_order_id)
++    assert by_exchange_id == {**reply, "id": order.exchange_order_id}
++
++
++async def test_status_of_a_partially_filled_order(simulated_exchange_manager):
++    exchange_manager = simulated_exchange_manager
++    order_id = await _resting_buy(exchange_manager)
++    order = _open_order(exchange_manager, order_id)
++    # as an exchange update of a partly filled order sets it
++    order.filled_quantity = decimal.Decimal("0.02")
++    order.filled_price = decimal.Decimal("899.5")
++    order.status = trading_enums.OrderStatus.PARTIALLY_FILLED
++
++    reply = await trading_model._async_get_gail_order(order_id)
++
++    assert reply["status"] == "open"
++    assert reply["octobot_status"] == "partially_filled"
++    assert reply["amount"] == 0.05
++    assert reply["filled"] == 0.02
++    assert reply["remaining"] == 0.03
++    assert reply["average"] == 899.5
++    assert reply["cost"] == pytest.approx(17.99)
++
++
++async def test_status_of_a_filled_order(simulated_exchange_manager):
++    created = await trading_model._async_create_order_on_exchange(_gail_market_order("buy", 25.0))
++
++    reply = await trading_model._async_get_gail_order(created["id"])
++
++    # OctoBot no longer tracks a filled order: its trade answers
++    assert reply["id"] == created["id"]
++    assert reply["order_id"] == created["id"]
++    assert reply["status"] == "filled"
++    assert reply["octobot_status"] == "filled"
++    assert reply["side"] == "buy"
++    assert reply["type"] == "market"
++    assert reply["amount"] == 0.025
++    assert reply["filled"] == 0.025
++    assert reply["remaining"] == 0.0
++    assert reply["average"] == float(MARK_PRICE)
++    assert reply["cost"] == 25.0
++    # its exchange id finds the same trade
++    by_exchange_id = await trading_model._async_get_gail_order(created["exchange_order_id"])
++    assert by_exchange_id == {**reply, "id": created["exchange_order_id"]}
++
++
++async def test_status_of_an_unknown_order(simulated_exchange_manager):
++    await _resting_buy(simulated_exchange_manager)
++    assert await trading_model._async_get_gail_order("not-an-order-id") is None
++
++
++# --- cancel_order -----------------------------------------------------------------------------------------------
++
++async def test_cancel_a_resting_limit_order(simulated_exchange_manager):
++    exchange_manager = simulated_exchange_manager
++    order_id = await _resting_buy(exchange_manager)
++    order = _open_order(exchange_manager, order_id)
++
++    reply = await trading_model._async_cancel_gail_order(order_id)
++
++    assert reply == _expected_cancel_reply(
++        order_id, order, "cancelled", "cancelled", detail="Order cancelled", cancelled=True
++    )
++    assert exchange_manager.exchange_personal_data.orders_manager.get_open_orders() == []
++    # its funds are free again
++    assert _holdings(exchange_manager, "USDT") == (STARTING_USDT, STARTING_USDT)
++    # OctoBot keeps the cancelled order as a trade: its status is still known
++    status = await trading_model._async_get_gail_order(order_id)
++    assert status["status"] == "cancelled"
++    assert status["octobot_status"] == "canceled"
++    assert status["amount"] == float(BUY_QUANTITY)
++    assert status["filled"] == 0.0
++    assert status["remaining"] == float(BUY_QUANTITY)
++    # cancelling it again: nothing left to cancel
++    again = await trading_model._async_cancel_gail_order(order_id)
++    assert again["status"] == "not_found"
++    assert again["cancelled"] is False
++    assert again["order_status"] == "cancelled"
++    assert again["order_id"] == order_id
++
++
++async def test_cancel_by_exchange_order_id(simulated_exchange_manager):
++    exchange_manager = simulated_exchange_manager
++    order_id = await _resting_buy(exchange_manager)
++    order = _open_order(exchange_manager, order_id)
++
++    reply = await trading_model._async_cancel_gail_order(order.exchange_order_id)
++
++    assert reply == _expected_cancel_reply(
++        order.exchange_order_id, order, "cancelled", "cancelled", detail="Order cancelled", cancelled=True
++    )
++    assert exchange_manager.exchange_personal_data.orders_manager.get_open_orders() == []
++
++
++async def test_cancel_a_filled_order_finds_nothing_to_cancel(simulated_exchange_manager):
++    created = await trading_model._async_create_order_on_exchange(_gail_market_order("buy", 25.0))
++
++    reply = await trading_model._async_cancel_gail_order(created["id"])
++
++    assert reply["status"] == "not_found"
++    assert reply["cancelled"] is False
++    assert reply["order_status"] == "filled"
++    assert reply["order_id"] == created["id"]
++    assert reply["symbol"] == SYMBOL
++    assert reply["exchange"] == "binance"
++
++
++async def test_cancel_an_unknown_order_finds_nothing_to_cancel(simulated_exchange_manager):
++    exchange_manager = simulated_exchange_manager
++    await _resting_buy(exchange_manager)
++
++    reply = await trading_model._async_cancel_gail_order("not-an-order-id")
++
++    assert reply == {
++        "id": "not-an-order-id",
++        "status": "not_found",
++        "cancelled": False,
++        "order_status": "unknown",
++        "order_id": None,
++        "exchange_order_id": None,
++        "exchange": None,
++        "symbol": None,
++        "detail": mock.ANY,
++    }
++    # the other order is untouched
++    assert len(exchange_manager.exchange_personal_data.orders_manager.get_open_orders()) == 1
++
++
++def _raising(error):
++    async def _cancel_order_with_id(*_, **__):
++        raise error
++    return _cancel_order_with_id
++
++
++def _returning(result):
++    async def _cancel_order_with_id(*_, **__):
++        return result
++    return _cancel_order_with_id
++
++
++@pytest.mark.parametrize("cancel_order_with_id, status, order_status", [
++    # the order filled while it was being cancelled
++    (_raising(trading_errors.FilledOrderError("Order is filled, it can't be cancelled")), "not_found", "filled"),
++    (_raising(trading_errors.ClosedOrderError("Order is closed, it can't be cancelled")), "not_found", "closed"),
++    # the exchange no longer has it
++    (_raising(trading_errors.OrderNotFoundOnCancelError("order does not exist")), "not_found", "unknown"),
++    # the exchange or OctoBot failed: the order is still open
++    (_raising(trading_errors.OpenOrderError("Order is open, but can't be cancelled")), "cancel_failed", "open"),
++    (_raising(trading_errors.OrderCancelError("bitget 503")), "cancel_failed", "open"),
++    (_raising(RuntimeError("unexpected")), "cancel_failed", "open"),
++    (_returning((False, None)), "cancel_failed", "open"),
++])
++async def test_cancel_outcomes_reported_by_the_trader(
++    simulated_exchange_manager, monkeypatch, cancel_order_with_id, status, order_status
++):
++    exchange_manager = simulated_exchange_manager
++    order_id = await _resting_buy(exchange_manager)
++    order = _open_order(exchange_manager, order_id)
++    cancel_mock = mock.AsyncMock(side_effect=cancel_order_with_id)
++    monkeypatch.setattr(trading_model.trading_api, "cancel_order_with_id", cancel_mock)
++
++    reply = await trading_model._async_cancel_gail_order(order_id)
++
++    assert reply == _expected_cancel_reply(order_id, order, status, order_status)
++    assert reply["detail"]
++    # cancelled through OctoBot's API, by OctoBot's order id, even when trading is disabled
++    cancel_mock.assert_awaited_once_with(
++        exchange_manager, order_id, wait_for_cancelling=True, force_if_disabled=True
++    )
++
++
++async def test_cancel_accepted_but_unconfirmed_by_the_exchange(simulated_exchange_manager, monkeypatch):
++    exchange_manager = simulated_exchange_manager
++    order_id = await _resting_buy(exchange_manager)
++    order = _open_order(exchange_manager, order_id)
++
++    async def _pending_cancel(*_, **__):
++        # an exchange answering the cancel request with a pending cancel status
++        order.status = trading_enums.OrderStatus.PENDING_CANCEL
++        return True, None
++
++    monkeypatch.setattr(trading_model.trading_api, "cancel_order_with_id", _pending_cancel)
++    reply = await trading_model._async_cancel_gail_order(order_id)
++    assert reply == _expected_cancel_reply(order_id, order, "cancel_pending", "open")
++
++    # a second request does not cancel it again
++    cancel_mock = mock.AsyncMock()
++    monkeypatch.setattr(trading_model.trading_api, "cancel_order_with_id", cancel_mock)
++    again = await trading_model._async_cancel_gail_order(order_id)
++    assert again == _expected_cancel_reply(order_id, order, "cancel_pending", "open")
++    cancel_mock.assert_not_awaited()
++    # and its status shows it is not cancelled yet
++    status = await trading_model._async_get_gail_order(order_id)
++    assert status["status"] == "open"
++    assert status["octobot_status"] == "canceling"
++
++
++# --- post-only limit orders -------------------------------------------------------------------------------------
++
++async def test_post_only_limit_order_is_sent_maker_only(simulated_exchange_manager):
++    exchange_manager = simulated_exchange_manager
++    order_id = await _resting_buy(exchange_manager, post_only=True)
++
++    # the trader adds exchange_creation_params to the exchange's createOrder params
++    assert _open_order(exchange_manager, order_id).exchange_creation_params == {"postOnly": True}
++
++
++async def test_orders_without_post_only_have_no_exchange_params(simulated_exchange_manager):
++    exchange_manager = simulated_exchange_manager
++    order_id = await _resting_buy(exchange_manager, post_only=False)
++
++    assert _open_order(exchange_manager, order_id).exchange_creation_params == {}
++
++
++@pytest.mark.parametrize("order_description, message", [
++    (_gail_limit_order("buy", BUY_QUANTITY, BUY_PRICE, post_only="true"), "post_only must be true or false"),
++    (_gail_limit_order("buy", BUY_QUANTITY, None, post_only=True), "needs an explicit price"),
++    ({**_gail_market_order("buy", 25.0), "post_only": True}, "only valid for limit orders"),
++])
++async def test_invalid_post_only_orders_are_refused(simulated_exchange_manager, order_description, message):
++    exchange_manager = simulated_exchange_manager
++    with pytest.raises(ValueError, match=message):
++        await trading_model._async_create_order_on_exchange(order_description)
++
++    assert exchange_manager.exchange_personal_data.orders_manager.get_open_orders() == []
++    assert _holdings(exchange_manager, "USDT") == (STARTING_USDT, STARTING_USDT)
++
++
++def _refuse_as_taking(**_):
++    # what RestExchange raises for ccxt.OrderImmediatelyFillable
++    # (binance {"code":-2010,"msg":"Order would immediately match and take."})
++    raise trading_errors.ExchangeOrderInstantTriggerError(
++        "Error when handling order binance Order would immediately match and take. Exchange is refusing this "
++        "order request because associated order would instantly trigger."
++    )
++
++
++async def test_post_only_order_that_would_take_is_a_definite_refusal(simulated_exchange_manager):
++    exchange_manager = simulated_exchange_manager
++    with _live_exchange(exchange_manager, _refuse_as_taking) as create_order_mock, pytest.raises(
++        web_interface_errors.GailOrderPostOnlyWouldTake
++    ) as refused:
++        await trading_model._async_create_order_on_exchange(
++            _gail_limit_order("buy", BUY_QUANTITY, BUY_PRICE, post_only=True)
++        )
++
++    create_order_mock.assert_awaited_once()
++    assert create_order_mock.await_args.kwargs["params"]["postOnly"] is True
++    assert isinstance(refused.value, ValueError)
++    assert refused.value.reply == {
++        "error": str(refused.value),
++        "reason": "post_only_would_take",
++        "checked_by": "exchange",
++        "exchange": "binance",
++        "symbol": SYMBOL,
++        "side": "buy",
++        "price": float(BUY_PRICE),
++        "order_quantity": float(BUY_QUANTITY),
++    }
++    assert exchange_manager.exchange_personal_data.orders_manager.get_open_orders() == []
++
++
++async def test_instant_trigger_without_post_only_stays_a_server_error(simulated_exchange_manager):
++    exchange_manager = simulated_exchange_manager
++    with _live_exchange(exchange_manager, _refuse_as_taking) as create_order_mock, pytest.raises(
++        RuntimeError, match="OctoBot did not return the created Gail order"
++    ):
++        await trading_model._async_create_order_on_exchange(_gail_limit_order("buy", BUY_QUANTITY, BUY_PRICE))
++
++    create_order_mock.assert_awaited_once()
++    assert "postOnly" not in create_order_mock.await_args.kwargs["params"]
+diff --git a/packages/tentacles/Services/Interfaces/web_interface/tests/test_neuralmimicry_gail_order_cancel_replies.py b/packages/tentacles/Services/Interfaces/web_interface/tests/test_neuralmimicry_gail_order_cancel_replies.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..cc602736bc1a99789e3f8514dd0f4d4a3012ec52
+--- /dev/null
++++ b/packages/tentacles/Services/Interfaces/web_interface/tests/test_neuralmimicry_gail_order_cancel_replies.py
+@@ -0,0 +1,270 @@
++#  NeuralMimicry overlay tests for the HTTP replies of Gail's order cancel and
++#  order status requests on /api/orders: Gail treats a 404 cancel as "nothing
++#  left to cancel" and retries only failures.
++#
++#  This library is free software; you can redistribute it and/or
++#  modify it under the terms of the GNU Lesser General Public
++#  License as published by the Free Software Foundation; either
++#  version 3.0 of the License, or (at your option) any later version.
++import json
++
++import pytest
++
++import octobot.enums
++import tentacles.Services.Interfaces.web_interface.errors as web_interface_errors
++import tentacles.Services.Interfaces.web_interface.models as web_interface_models
++import tentacles.Services.Interfaces.web_interface.models.trading as trading_model
++import tentacles.Services.Interfaces.web_interface.tests as web_interface_tests
++try:
++    import tentacles.Services.Interfaces.web_interface.tests.distribution_tester as distribution_tester
++except ImportError:
++    # web interface test layout of upstream 3.0.0-beta3
++    import tentacles.Services.Interfaces.web_interface.tests.models.distributions.distribution_tester \
++        as distribution_tester  # type: ignore[no-redef]
++
++
++pytestmark = pytest.mark.asyncio
++
++DISTRIBUTION = octobot.enums.OctoBotDistribution.DEFAULT
++NOT_SENT = object()
++# what each order's cancel ends with on the (faked) bot
++CANCEL_OUTCOMES = {
++    "open-1": "cancelled",
++    "open-2": "cancelled",
++    "1385293520781557760": "cancelled",
++    "filled-1": "not_found",
++    "cancelling-1": "cancel_pending",
++    "stuck-1": "cancel_failed",
++}
++
++
++def _url(web_interface_instance, path):
++    return f"{distribution_tester.LOCAL_HOST_URL}{web_interface_instance.port}{path}"
++
++
++async def _requests(*requests):
++    # one web interface for several (method, path, json body) requests
++    replies = []
++    async with web_interface_tests.get_web_interface(False, DISTRIBUTION) as web_interface_instance:
++        async with distribution_tester._distribution_test_client_session() as session:
++            for method, path, body in requests:
++                # send JSON text as is: aiohttp drops json=None instead of sending null
++                kwargs = {} if body is NOT_SENT else {
++                    "data": json.dumps(body), "headers": {"Content-Type": "application/json"}
++                }
++                async with session.request(method, _url(web_interface_instance, path), **kwargs) as resp:
++                    replies.append((resp.status, json.loads(await resp.text())))
++    return replies
++
++
++def _cancel_reply(order_id, status):
++    return {
++        "id": order_id,
++        "status": status,
++        "cancelled": status == "cancelled",
++        "order_status": {"cancelled": "cancelled", "not_found": "filled"}.get(status, "open"),
++        "order_id": order_id,
++        "exchange_order_id": None,
++        "exchange": "bitget",
++        "symbol": "BTC/USDT",
++        "detail": f"{status} {order_id}",
++    }
++
++
++def _status_reply(order_id):
++    return {
++        "id": order_id,
++        "order_id": order_id,
++        "exchange_order_id": "1385293520781557760",
++        "exchange": "bitget",
++        "symbol": "BTC/USDT",
++        "side": "buy",
++        "type": "limit",
++        "status": "open",
++        "octobot_status": "partially_filled",
++        "price": 90000.0,
++        "amount": 0.001,
++        "filled": 0.0004,
++        "remaining": 0.0006,
++        "average": 89990.0,
++        "cost": 35.996,
++        "timestamp": 1764900000.0,
++    }
++
++
++@pytest.fixture
++def cancelled_ids(monkeypatch):
++    # The real route, request parsing and bot-loop hop; a fake bot answers each order's cancel.
++    cancelled = []
++
++    async def _cancel(order_id):
++        cancelled.append(order_id)
++        return _cancel_reply(order_id, CANCEL_OUTCOMES.get(order_id, "not_found"))
++
++    monkeypatch.setattr(trading_model, "_async_cancel_gail_order", _cancel)
++    return cancelled
++
++
++@pytest.fixture
++def looked_up_ids(monkeypatch):
++    looked_up = []
++
++    async def _get(order_id):
++        looked_up.append(order_id)
++        return _status_reply(order_id) if order_id.startswith("open") else None
++
++    monkeypatch.setattr(trading_model, "_async_get_gail_order", _get)
++    return looked_up
++
++
++async def test_cancel_accepts_each_gail_id_body(cancelled_ids):
++    replies = await _requests(
++        # Gail's body
++        ("POST", "/api/orders?action=cancel_order", {"id": "open-1"}),
++        ("POST", "/api/orders?action=cancel_order", {"order_id": "open-1"}),
++        # the OctoBot web UI's body
++        ("POST", "/api/orders?action=cancel_order", "open-1"),
++        # the exchange id of an accepted_unconfirmed order
++        ("POST", "/api/orders?action=cancel_order", {"exchange_order_id": "1385293520781557760"}),
++        # the action in the body
++        ("POST", "/api/orders", {"action": "cancel_order", "id": "open-2"}),
++    )
++
++    assert replies == [
++        (200, _cancel_reply("open-1", "cancelled")),
++        (200, _cancel_reply("open-1", "cancelled")),
++        (200, _cancel_reply("open-1", "cancelled")),
++        (200, _cancel_reply("1385293520781557760", "cancelled")),
++        (200, _cancel_reply("open-2", "cancelled")),
++    ]
++    assert cancelled_ids == ["open-1", "open-1", "open-1", "1385293520781557760", "open-2"]
++
++
++async def test_cancel_status_codes(cancelled_ids):
++    replies = await _requests(
++        # unknown, or already filled/cancelled: nothing left to cancel
++        ("POST", "/api/orders?action=cancel_order", {"id": "unknown-1"}),
++        ("POST", "/api/orders?action=cancel_order", {"id": "filled-1"}),
++        # the exchange accepted the cancel request but has not confirmed it
++        ("POST", "/api/orders?action=cancel_order", {"id": "cancelling-1"}),
++        # still open: the exchange or OctoBot failed
++        ("POST", "/api/orders?action=cancel_order", {"id": "stuck-1"}),
++    )
++
++    assert replies == [
++        (404, _cancel_reply("unknown-1", "not_found")),
++        (404, _cancel_reply("filled-1", "not_found")),
++        (202, _cancel_reply("cancelling-1", "cancel_pending")),
++        (500, _cancel_reply("stuck-1", "cancel_failed")),
++    ]
++
++
++async def test_cancel_a_list_of_orders(cancelled_ids):
++    replies = await _requests(
++        ("POST", "/api/orders?action=cancel_order",
++         ["open-1", {"order_id": "open-2"}, {"id": "unknown-1"}, {"id": "cancelling-1"}]),
++        ("POST", "/api/orders?action=cancel_order", [{"id": "open-1"}, {"id": "stuck-1"}]),
++    )
++
++    # one result per id, in order: a not found order is not a failure
++    assert replies[0] == (200, [
++        _cancel_reply("open-1", "cancelled"),
++        _cancel_reply("open-2", "cancelled"),
++        _cancel_reply("unknown-1", "not_found"),
++        _cancel_reply("cancelling-1", "cancel_pending"),
++    ])
++    # an order still open after a failed cancel fails the request, each result is still given
++    assert replies[1] == (500, [_cancel_reply("open-1", "cancelled"), _cancel_reply("stuck-1", "cancel_failed")])
++
++
++@pytest.mark.parametrize("body", [
++    NOT_SENT, None, {}, {"id": ""}, {"id": True}, {"symbol": "BTC/USDT"}, [], ["open-1", {"id": None}],
++])
++async def test_malformed_cancel_requests_are_400(cancelled_ids, body):
++    [(status, reply)] = await _requests(("POST", "/api/orders?action=cancel_order", body))
++
++    assert status == 400
++    assert reply["status"] == "invalid_request"
++    assert reply["error"]
++    # nothing was cancelled, not even the valid ids of a list
++    assert cancelled_ids == []
++
++
++async def test_get_order(looked_up_ids):
++    replies = await _requests(
++        ("POST", "/api/orders?action=get_order", {"id": "open-1"}),
++        ("POST", "/api/orders?action=get_order", {"order_id": "open-1"}),
++        ("POST", "/api/orders?action=get_order", "open-1"),
++        ("GET", "/api/orders?action=get_order&id=open-1", NOT_SENT),
++        ("GET", "/api/orders?action=get_order&order_id=open-1", NOT_SENT),
++        ("POST", "/api/orders?action=get_order", {"id": "gone-1"}),
++        ("GET", "/api/orders?action=get_order&id=gone-1", NOT_SENT),
++    )
++
++    not_found = {
++        "id": "gone-1",
++        "status": "not_found",
++        "detail": "OctoBot has no open order, closed order or trade with this id",
++    }
++    assert replies == [
++        (200, _status_reply("open-1")),
++        (200, _status_reply("open-1")),
++        (200, _status_reply("open-1")),
++        (200, _status_reply("open-1")),
++        (200, _status_reply("open-1")),
++        (404, not_found),
++        (404, not_found),
++    ]
++    assert looked_up_ids == ["open-1"] * 5 + ["gone-1"] * 2
++
++
++async def test_malformed_get_order_requests_are_400(looked_up_ids):
++    replies = await _requests(
++        ("POST", "/api/orders?action=get_order", NOT_SENT),
++        ("POST", "/api/orders?action=get_order", {}),
++        # one order per request
++        ("POST", "/api/orders?action=get_order", ["open-1", "open-2"]),
++        ("GET", "/api/orders?action=get_order", NOT_SENT),
++        ("GET", "/api/orders?action=get_order&id=", NOT_SENT),
++    )
++
++    assert [status for status, _ in replies] == [400] * 5
++    assert all(reply["status"] == "invalid_request" and reply["error"] for _, reply in replies)
++    assert looked_up_ids == []
++
++
++async def test_get_orders_without_action_still_lists_open_orders(looked_up_ids):
++    [(status, reply)] = await _requests(("GET", "/api/orders", NOT_SENT))
++
++    assert status == 200
++    assert reply == []
++    assert looked_up_ids == []
++
++
++@pytest.mark.parametrize("action, body", [
++    ("create_order", {"exchange": "binance", "symbol": "BTC/USDT", "side": "buy", "type": "limit",
++                      "quantity": 0.05, "price": 1001, "post_only": True}),
++    ("create_orders", [{"exchange": "binance", "symbol": "BTC/USDT", "side": "buy", "type": "limit",
++                        "quantity": 0.05, "price": 1001, "post_only": True}]),
++])
++async def test_post_only_order_that_would_take_is_a_definite_422(monkeypatch, action, body):
++    reply = {
++        "error": "binance Order would immediately match and take.",
++        "reason": "post_only_would_take",
++        "checked_by": "exchange",
++        "exchange": "binance",
++        "symbol": "BTC/USDT",
++        "side": "buy",
++        "price": 1001.0,
++        "order_quantity": 0.05,
++    }
++
++    def _refuse(_):
++        raise web_interface_errors.GailOrderPostOnlyWouldTake(reply["error"], reply)
++
++    monkeypatch.setattr(web_interface_models, action, _refuse)
++    [(status, text)] = await _requests(("POST", f"/api/orders?action={action}", body))
++
++    # 4xx with a machine-readable reason: the exchange did not create this order
++    assert status == 422
++    assert text == reply
