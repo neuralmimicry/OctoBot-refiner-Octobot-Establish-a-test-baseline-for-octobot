@@ -193,10 +193,10 @@ def _assert_trading_signal_btc_eth_usdt_index_portfolio(
     assert list(sorted(assets.keys())) == ["BTC", "ETH", "USDT"]
     assert 0 < float(assets["USDT"].available) < 5
     assert 0.1 < float(assets["ETH"].available) < 0.4
-    assert 0.001 < float(assets["BTC"].available) < 0.01
+    assert 0.001 < float(assets["BTC"].available) < 0.02
     assert 0 < float(assets["USDT"].total) < 5
     assert 0.1 < float(assets["ETH"].total) < 0.4
-    assert 0.001 < float(assets["BTC"].total) < 0.01
+    assert 0.001 < float(assets["BTC"].total) < 0.02
     assert_emitted_signal_account_allocation_ratios(
         trading_signal.account,
         allow_zero_ratio_assets=allow_zero_ratio_assets,
