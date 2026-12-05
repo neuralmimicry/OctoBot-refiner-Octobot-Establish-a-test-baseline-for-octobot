@@ -59,3 +59,4 @@ patches/0050-gail-order-exchange-minimum.patch build
 patches/0051-gail-order-exchange-minimum-test.patch tests
 patches/0052-gail-order-accepted-unconfirmed.patch build
 patches/0053-gail-order-accepted-unconfirmed-test.patch tests
+patches/0054-index-test-btc-price-band.patch tests
