@@ -1,0 +1,789 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NeuralMimicry overlay <overlay@neuralmimicry.ai>
+Date: Sat, 5 Dec 2026 11:00:00 +0000
+Subject: [PATCH 55/56] cancel Gail orders by id and report their status
+
+Tag: build
+Ansible task: none (Gail order route fix, like patches 0046, 0048, 0050 and 0052)
+
+Gail cancels with POST /api/orders?action=cancel_order and the body
+{"id": "<order id>"}. Patch 0012 passed that whole body to
+interfaces_util.cancel_orders as if it were the order id, so no order was
+ever found and every Gail cancel answered HTTP 500. Gail had no caller
+yet; it now keeps resting limit orders (a maker grid) and needs cancel,
+an order's status and post-only limits.
+
+cancel_order accepts {"id": ...}, {"order_id": ...},
+{"exchange_order_id": ...}, an id string (the OctoBot web UI's body) or a
+list of those. An id is OctoBot's order id (the id create_order returns)
+or the exchange's order id (the id of an accepted_unconfirmed reply). Each
+order is cancelled in the bot loop with octobot_trading.api
+.cancel_order_with_id (wait_for_cancelling, force_if_disabled like the
+create path) and answered with a JSON result: status "cancelled" (HTTP
+200), "cancel_pending" (202: the exchange accepted the cancel request but
+has not confirmed it), "not_found" (404: unknown id, or the order is
+already filled, cancelled or closed, so nothing is left to cancel) or
+"cancel_failed" (500: the order is still open, the exchange or OctoBot
+failed, or the bot loop timed out), with the order's state in
+order_status (open, filled, cancelled, closed, unknown). A list body
+answers a list of per-id results, HTTP 500 when any cancel failed and 200
+otherwise. A body without a usable id is HTTP 400 with status
+"invalid_request" and nothing is cancelled.
+
+get_order (POST /api/orders?action=get_order with the same single-id
+bodies, or GET /api/orders?action=get_order&id=<order id>) is read-only.
+It answers 200 with id, order_id, exchange_order_id, exchange, symbol,
+side, type, status (open, filled, cancelled, closed, unknown),
+octobot_status, price, amount (base quantity), filled, remaining,
+average, cost and timestamp, from OctoBot's orders while the order is
+tracked and from its trades once it is closed (filled, or cancelled when
+the exchange keeps cancelled orders as trades). 404 with status
+"not_found" when OctoBot has no record of the id, 400 for a malformed
+request.
+
+create_order and create_orders accept "post_only": true for limit
+orders with an explicit price: octobot_trading.api.create_order takes
+the new optional exchange_creation_params, which the trader already adds
+to the exchange's createOrder params, and the route sends ccxt's unified
+{"postOnly": true}. post_only on a market order, without a price or not a
+boolean is HTTP 400. When the exchange refuses the order as it would take
+liquidity (ccxt OrderImmediatelyFillable, already raised as
+ExchangeOrderInstantTriggerError) the reply is HTTP 422 with reason
+"post_only_would_take" and checked_by "exchange". The trader simulator
+does not apply post_only. Orders without post_only are created and
+answered as before.
+
+create_order replies also carry the order's exchange_order_id when it
+has one (id and order_id are unchanged). It is the exchange's own id: it
+keeps finding the order should OctoBot reload its open orders from the
+exchange under new OctoBot ids (a restart without stored order details).
+
+The route keeps its login guard, the GET order list is unchanged and the
+OctoBot web UI's cancel_orders action is untouched.
+---
+ .../Interfaces/web_interface/api/trading.py   |  44 +-
+ .../Interfaces/web_interface/constants.py     |  26 +
+ .../Interfaces/web_interface/errors.py        |  16 +
+ .../web_interface/models/__init__.py          |   4 +
+ .../web_interface/models/trading.py           | 465 ++++++++++++++++++
+ .../trading/octobot_trading/api/orders.py     |   5 +-
+ 6 files changed, 553 insertions(+), 7 deletions(-)
+
+diff --git a/packages/tentacles/Services/Interfaces/web_interface/api/trading.py b/packages/tentacles/Services/Interfaces/web_interface/api/trading.py
+index 980591648b83294d86df396cefd39a2b7814a5a5..5e43871d34ce07a4e3bc59d20f3e056dec99c34c 100644
+--- a/packages/tentacles/Services/Interfaces/web_interface/api/trading.py
++++ b/packages/tentacles/Services/Interfaces/web_interface/api/trading.py
+@@ -90,6 +90,35 @@ def _get_market_ticker(exchange_name, symbol):
+         "timestamp": timestamp,
+     }
+ 
++def _gail_invalid_order_request(err: errors.GailOrderRequestError):
++    return flask.jsonify({
++        "status": web_interface_constants.GAIL_ORDER_INVALID_REQUEST,
++        "error": str(err),
++    }), 400
++
++
++def _gail_order_cancel(request_data):
++    try:
++        reply = models.cancel_gail_orders(request_data)
++    except errors.GailOrderRequestError as err:
++        return _gail_invalid_order_request(err)
++    if isinstance(reply, list):
++        # each order has its own result: only an order still open after a failed cancel fails the request
++        failed = any(
++            result["status"] == web_interface_constants.GAIL_ORDER_CANCEL_FAILED for result in reply
++        )
++        return flask.jsonify(reply), 500 if failed else 200
++    return flask.jsonify(reply), web_interface_constants.GAIL_ORDER_CANCEL_HTTP_STATUS[reply["status"]]
++
++
++def _gail_order_status(request_data):
++    try:
++        reply = models.get_gail_order(request_data)
++    except errors.GailOrderRequestError as err:
++        return _gail_invalid_order_request(err)
++    return flask.jsonify(reply), 404 if reply["status"] == web_interface_constants.GAIL_ORDER_NOT_FOUND else 200
++
++
+ def register(blueprint):
+     market_history.register(blueprint, _get_exchange_manager)
+ 
+@@ -137,6 +166,9 @@ def register(blueprint):
+     @login.login_required_when_activated
+     def orders():
+         if flask.request.method == 'GET':
++            if flask.request.args.get("action") == "get_order":
++                # GAIL_ORDER_API_COMPATIBILITY_PATCH: read-only, like the open orders list below
++                return _gail_order_status(flask.request.args.to_dict())
+             return flask.jsonify(models.get_all_orders_data())
+         elif flask.request.method == "POST":
+             result = ""
+@@ -156,7 +188,7 @@ def register(blueprint):
+             if action == "create_order":
+                 try:
+                     result = models.create_order(request_data)
+-                except errors.GailOrderBelowExchangeMinimum as err:
++                except (errors.GailOrderBelowExchangeMinimum, errors.GailOrderPostOnlyWouldTake) as err:
+                     # the exchange did not and will not create this order: a definite refusal
+                     return flask.jsonify(err.reply), 422
+                 except ValueError as err:
+@@ -169,7 +201,7 @@ def register(blueprint):
+             elif action == "create_orders":
+                 try:
+                     result = models.create_orders(request_data)
+-                except errors.GailOrderBelowExchangeMinimum as err:
++                except (errors.GailOrderBelowExchangeMinimum, errors.GailOrderPostOnlyWouldTake) as err:
+                     # the exchange did not and will not create this order: a definite refusal
+                     return flask.jsonify(err.reply), 422
+                 except ValueError as err:
+@@ -182,10 +214,10 @@ def register(blueprint):
+                 ):
+                     return flask.jsonify(result), 202
+             elif action == "cancel_order":
+-                if interfaces_util.cancel_orders([request_data]):
+-                    result = "Order cancelled"
+-                else:
+-                    return util.get_rest_reply('Impossible to cancel order: order not found.', 500)
++                # {"id": ...}, {"order_id": ...}, an id string or a list of those
++                return _gail_order_cancel(request_data)
++            elif action == "get_order":
++                return _gail_order_status(request_data)
+             elif action == "cancel_orders":
+                 removed_count = interfaces_util.cancel_orders(request_data)
+                 result = f"{removed_count} orders cancelled"
+diff --git a/packages/tentacles/Services/Interfaces/web_interface/constants.py b/packages/tentacles/Services/Interfaces/web_interface/constants.py
+index 3f54830bac4a88101f0e510ab18731fd78c71a37..9c06b3a23d52ca08a9d67e1753ea59b1b9008f7a 100644
+--- a/packages/tentacles/Services/Interfaces/web_interface/constants.py
++++ b/packages/tentacles/Services/Interfaces/web_interface/constants.py
+@@ -26,6 +26,32 @@ GAIL_ORDER_CHECKED_BY_OCTOBOT = "octobot"
+ GAIL_ORDER_CHECKED_BY_EXCHANGE = "exchange"
+ # the exchange accepted the order (it has an exchange order id) but OctoBot could not confirm it
+ GAIL_ORDER_STATUS_ACCEPTED_UNCONFIRMED = "accepted_unconfirmed"
++# a post-only limit order the exchange refused because it would have taken liquidity
++GAIL_ORDER_REJECTION_POST_ONLY_WOULD_TAKE = "post_only_would_take"
++# ccxt unified createOrder param of a post-only (maker only) limit order
++GAIL_ORDER_POST_ONLY_EXCHANGE_PARAM = "postOnly"
++
++# Gail order API cancel_order (status of each order's result) and get_order replies
++GAIL_ORDER_CANCELLED = "cancelled"
++GAIL_ORDER_CANCEL_PENDING = "cancel_pending"
++GAIL_ORDER_CANCEL_FAILED = "cancel_failed"
++GAIL_ORDER_NOT_FOUND = "not_found"
++GAIL_ORDER_INVALID_REQUEST = "invalid_request"
++GAIL_ORDER_CANCEL_HTTP_STATUS = {
++    GAIL_ORDER_CANCELLED: 200,
++    # the exchange accepted the cancel request but has not confirmed it yet
++    GAIL_ORDER_CANCEL_PENDING: 202,
++    # unknown id, or the order is already filled, cancelled or closed: nothing left to cancel
++    GAIL_ORDER_NOT_FOUND: 404,
++    # the order is still open: the exchange or OctoBot failed to cancel it
++    GAIL_ORDER_CANCEL_FAILED: 500,
++}
++# order states of get_order replies (and of cancel_order's order_status)
++GAIL_ORDER_STATE_OPEN = "open"
++GAIL_ORDER_STATE_FILLED = "filled"
++GAIL_ORDER_STATE_CANCELLED = "cancelled"
++GAIL_ORDER_STATE_CLOSED = "closed"
++GAIL_ORDER_STATE_UNKNOWN = "unknown"
+ 
+ # config keys
+ CONFIG_WATCHED_SYMBOLS = "watched_symbols"
+diff --git a/packages/tentacles/Services/Interfaces/web_interface/errors.py b/packages/tentacles/Services/Interfaces/web_interface/errors.py
+index bda4a8c7441fe1be19427e413d4f179ef1cb30a2..55c4c9c5557ce0615e88763f870381ae1d1674f6 100644
+--- a/packages/tentacles/Services/Interfaces/web_interface/errors.py
++++ b/packages/tentacles/Services/Interfaces/web_interface/errors.py
+@@ -32,3 +32,19 @@ class GailOrderBelowExchangeMinimum(ValueError):
+     def __init__(self, message: str, reply: dict):
+         super().__init__(message)
+         self.reply = reply
++
++
++class GailOrderPostOnlyWouldTake(ValueError):
++    """
++    Raised when the exchange refuses a post-only Gail limit order because it would immediately take liquidity.
++    The exchange did not create it. reply is the API reply body.
++    """
++    def __init__(self, message: str, reply: dict):
++        super().__init__(message)
++        self.reply = reply
++
++
++class GailOrderRequestError(ValueError):
++    """
++    Raised when a Gail order cancel_order or get_order request is malformed (no usable order id)
++    """
+diff --git a/packages/tentacles/Services/Interfaces/web_interface/models/__init__.py b/packages/tentacles/Services/Interfaces/web_interface/models/__init__.py
+index 0767a34e595680b941744be418ba95a46ff40f40..b6b7fb7b6763537b335a3d40a17c441b9ffa5dec 100644
+--- a/packages/tentacles/Services/Interfaces/web_interface/models/__init__.py
++++ b/packages/tentacles/Services/Interfaces/web_interface/models/__init__.py
+@@ -279,6 +279,8 @@ from tentacles.Services.Interfaces.web_interface.models.trading import (
+     # GAIL_ORDER_API_COMPATIBILITY_PATCH
+     create_order,
+     create_orders,
++    cancel_gail_orders,
++    get_gail_order,
+     get_all_orders_data,
+     get_all_trades_data,
+     get_all_positions_data,
+@@ -494,6 +496,8 @@ __all__ = [
+     "get_pnl_history",
+     "create_order",
+     "create_orders",
++    "cancel_gail_orders",
++    "get_gail_order",
+     "get_all_orders_data",
+     "get_all_trades_data",
+     "get_all_positions_data",
+diff --git a/packages/tentacles/Services/Interfaces/web_interface/models/trading.py b/packages/tentacles/Services/Interfaces/web_interface/models/trading.py
+index 62f53263d865cbf390f2fb413d413903bccd6e6f..156d60cf34bbef857f9b1e0c0af58ca42e5b3abc 100644
+--- a/packages/tentacles/Services/Interfaces/web_interface/models/trading.py
++++ b/packages/tentacles/Services/Interfaces/web_interface/models/trading.py
+@@ -13,6 +13,7 @@
+ #
+ #  You should have received a copy of the GNU Lesser General Public
+ #  License along with this library.
++import asyncio
+ import decimal
+ import time
+ import typing
+@@ -20,6 +21,7 @@ import sortedcontainers
+ 
+ import octobot_services.interfaces.util as interfaces_util
+ import octobot_trading.api as trading_api
++import octobot_trading.constants as trading_constants
+ import octobot_trading.personal_data as trading_personal_data
+ import octobot_trading.enums as trading_enums
+ import octobot_trading.errors as trading_errors
+@@ -525,6 +527,47 @@ def _unconfirmed_gail_order_reply(
+     return reply
+ 
+ 
++def _gail_order_post_only(order_description) -> bool:
++    post_only = order_description.get("post_only")
++    if post_only is None:
++        return False
++    if not isinstance(post_only, bool):
++        raise ValueError(f"post_only must be true or false, not {post_only!r}")
++    return post_only
++
++
++class GailPostOnlyRejectionReply(typing.TypedDict):
++    """Body of the HTTP 422 a post-only Gail limit order the exchange refused as taking liquidity gets."""
++    error: str
++    reason: str
++    checked_by: str
++    exchange: str
++    symbol: str
++    side: str
++    price: float
++    order_quantity: float
++
++
++def _gail_order_post_only_would_take(
++    exchange_manager, symbol, side, quantity, price, message
++) -> errors.GailOrderPostOnlyWouldTake:
++    reply: GailPostOnlyRejectionReply = {
++        "error": message,
++        "reason": web_interface_constants.GAIL_ORDER_REJECTION_POST_ONLY_WOULD_TAKE,
++        "checked_by": web_interface_constants.GAIL_ORDER_CHECKED_BY_EXCHANGE,
++        "exchange": trading_api.get_exchange_name(exchange_manager),
++        "symbol": symbol,
++        "side": side,
++        "price": float(price),
++        "order_quantity": float(quantity),
++    }
++    logging.get_logger("TradingModel").warning(
++        f"Gail post-only {symbol} {side} order of {quantity} at {price} refused by {reply['exchange']}: it would "
++        f"have taken liquidity. {message}"
++    )
++    return errors.GailOrderPostOnlyWouldTake(message, reply)
++
++
+ def _gail_order_below_exchange_minimum(
+     exchange_manager, symbol, side, quantity, price, symbol_market, checked_by, message
+ ) -> errors.GailOrderBelowExchangeMinimum:
+@@ -607,7 +650,12 @@ async def _async_create_order_on_exchange(order_description):
+             else trading_enums.TraderOrderType.SELL_MARKET
+         )
+ 
++    post_only = _gail_order_post_only(order_description)
++    if post_only and "limit" not in order_type_name:
++        raise ValueError("post_only is only valid for limit orders")
+     requested_price = order_description.get("price")
++    if post_only and requested_price is None:
++        raise ValueError("A post_only limit order needs an explicit price")
+     price = (
+         _positive_gail_order_decimal(requested_price, "price")
+         if requested_price is not None
+@@ -655,6 +703,10 @@ async def _async_create_order_on_exchange(order_description):
+             price=adapted_price,
+             force_if_disabled=True,
+             raise_all_creation_error=True,
++            # Maker only: the exchange refuses (or cancels) it instead of letting it take liquidity.
++            exchange_creation_params=(
++                {web_interface_constants.GAIL_ORDER_POST_ONLY_EXCHANGE_PARAM: True} if post_only else None
++            ),
+         )
+     except trading_errors.UnconfirmedOrderCreationError as err:
+         # The exchange accepted the order but OctoBot could not fetch or register it: return its identity,
+@@ -669,6 +721,16 @@ async def _async_create_order_on_exchange(order_description):
+             web_interface_constants.GAIL_ORDER_CHECKED_BY_EXCHANGE,
+             str(err),
+         ) from err
++    except trading_errors.ExchangeOrderInstantTriggerError as err:
++        if post_only:
++            # The exchange refused this maker-only order as it would have taken liquidity: it was not created.
++            raise _gail_order_post_only_would_take(
++                exchange_manager, symbol, side, adapted_quantity, adapted_price, str(err)
++            ) from err
++        logging.get_logger("TradingModel").exception(
++            err, True, f"Error when creating Gail {symbol} {side} order: {err}"
++        )
++        raise RuntimeError("OctoBot did not return the created Gail order") from err
+     except Exception as err:
+         logging.get_logger("TradingModel").exception(
+             err, True, f"Error when creating Gail {symbol} {side} order: {err}"
+@@ -684,6 +746,10 @@ async def _async_create_order_on_exchange(order_description):
+     if order_id:
+         result.setdefault("id", order_id)
+         result.setdefault("order_id", order_id)
++    if created_order.exchange_order_id is not None:
++        # cancel_order and get_order also find the order by the exchange's id, which stays valid should OctoBot
++        # reload the order from the exchange under a new OctoBot id
++        result.setdefault("exchange_order_id", str(created_order.exchange_order_id))
+     result.setdefault("symbol", symbol)
+     result.setdefault("side", side)
+     result.setdefault("exchange", trading_api.get_exchange_name(exchange_manager))
+@@ -716,6 +782,405 @@ def create_orders(order_descriptions):
+     return created_orders
+ 
+ 
++# GAIL_ORDER_API_COMPATIBILITY_PATCH: cancel_order and get_order by order id.
++# An id is OctoBot's order id (the id and order_id create_order returns) or the
++# exchange's order id (the id of an accepted_unconfirmed create reply).
++_GAIL_ORDER_ID_KEYS = ("id", "order_id", "exchange_order_id")
++_GAIL_OPEN_ORDER_STATUSES = (
++    trading_enums.OrderStatus.PENDING_CREATION,
++    trading_enums.OrderStatus.OPEN,
++    trading_enums.OrderStatus.PARTIALLY_FILLED,
++    trading_enums.OrderStatus.PENDING_CANCEL,
++)
++_GAIL_CLOSED_ORDER_STATUSES = (
++    trading_enums.OrderStatus.CLOSED,
++    trading_enums.OrderStatus.EXPIRED,
++    trading_enums.OrderStatus.REJECTED,
++)
++
++
++class GailOrderCancelReply(typing.TypedDict):
++    """One order's result of POST /api/orders?action=cancel_order."""
++    id: str
++    # cancelled, cancel_pending, not_found or cancel_failed (see GAIL_ORDER_CANCEL_HTTP_STATUS)
++    status: str
++    cancelled: bool
++    # the order's state: open, filled, cancelled, closed or unknown
++    order_status: str
++    order_id: typing.Optional[str]
++    exchange_order_id: typing.Optional[str]
++    exchange: typing.Optional[str]
++    symbol: typing.Optional[str]
++    detail: str
++
++
++class GailOrderStatusReply(typing.TypedDict):
++    """Body of the HTTP 200 of POST /api/orders?action=get_order (or GET ?action=get_order&id=)."""
++    id: str
++    order_id: typing.Optional[str]
++    exchange_order_id: typing.Optional[str]
++    exchange: str
++    symbol: str
++    side: typing.Optional[str]
++    type: typing.Optional[str]
++    # open, filled, cancelled, closed or unknown
++    status: str
++    # OctoBot's own order status (ex: "canceling" for an open order being cancelled)
++    octobot_status: str
++    # limit price
++    price: typing.Optional[float]
++    # base asset quantity
++    amount: float
++    filled: float
++    remaining: float
++    # average fill price, None until something is filled
++    average: typing.Optional[float]
++    # quote notional filled so far
++    cost: float
++    # creation time, unix seconds
++    timestamp: typing.Optional[float]
++
++
++class GailOrderNotFoundReply(typing.TypedDict):
++    """Body of the HTTP 404 of get_order for an order OctoBot has no record of."""
++    id: str
++    status: str
++    detail: str
++
++
++def _gail_order_id(entry) -> str:
++    value = entry
++    if isinstance(entry, dict):
++        value = next((entry[key] for key in _GAIL_ORDER_ID_KEYS if entry.get(key) not in (None, "")), None)
++    if isinstance(value, bool) or not isinstance(value, (str, int)):
++        raise errors.GailOrderRequestError(
++            'An order id is required: {"id": "<order id>"}, {"order_id": "<order id>"} or "<order id>"'
++        )
++    order_id = str(value).strip()
++    if not order_id:
++        raise errors.GailOrderRequestError("The order id is empty")
++    return order_id
++
++
++def parse_gail_order_ids(request_data) -> tuple[list[str], bool]:
++    """
++    :return: the order ids of a cancel_order or get_order request body and whether the body is a list
++    """
++    if isinstance(request_data, list):
++        if not request_data:
++            raise errors.GailOrderRequestError("The order id list is empty")
++        return [_gail_order_id(entry) for entry in request_data], True
++    return [_gail_order_id(request_data)], False
++
++
++def _is_gail_order_id(order_id: str, *candidate_ids) -> bool:
++    return any(candidate is not None and str(candidate) == order_id for candidate in candidate_ids)
++
++
++def _gail_order_exchange_managers() -> list:
++    # Gail orders are created with force_if_disabled: look on every exchange that has a trader
++    return [
++        exchange_manager
++        for exchange_manager in interfaces_util.get_exchange_managers()
++        if trading_api.has_trader(exchange_manager)
++    ]
++
++
++def _find_gail_order(order_id: str) -> tuple:
++    """
++    :return: (exchange manager, order) of an order OctoBot tracks (open or not yet cleared), (None, None) otherwise
++    """
++    for exchange_manager in _gail_order_exchange_managers():
++        for order in (
++            *trading_api.get_all_orders(exchange_manager),
++            *trading_api.get_pending_creation_orders(exchange_manager),
++        ):
++            if _is_gail_order_id(order_id, order.order_id, order.exchange_order_id):
++                return exchange_manager, order
++    return None, None
++
++
++def _find_gail_order_trades(order_id: str) -> tuple:
++    """
++    :return: (exchange manager, trades) OctoBot recorded for an order it no longer tracks: its fills or its
++    cancellation. (None, []) when there is none.
++    """
++    for exchange_manager in _gail_order_exchange_managers():
++        trades = [
++            trade
++            for trade in trading_api.get_trade_history(exchange_manager, include_cancelled=True)
++            if _is_gail_order_id(order_id, trade.origin_order_id, trade.exchange_order_id)
++        ]
++        if trades:
++            return exchange_manager, trades
++    return None, []
++
++
++def _gail_closed_order_state(status) -> str:
++    if status is trading_enums.OrderStatus.FILLED:
++        return web_interface_constants.GAIL_ORDER_STATE_FILLED
++    if status is trading_enums.OrderStatus.CANCELED:
++        return web_interface_constants.GAIL_ORDER_STATE_CANCELLED
++    if status in _GAIL_CLOSED_ORDER_STATUSES:
++        return web_interface_constants.GAIL_ORDER_STATE_CLOSED
++    return web_interface_constants.GAIL_ORDER_STATE_UNKNOWN
++
++
++def _gail_order_state(order) -> str:
++    if order.is_filled():
++        return web_interface_constants.GAIL_ORDER_STATE_FILLED
++    if order.is_cancelled():
++        return web_interface_constants.GAIL_ORDER_STATE_CANCELLED
++    if order.status in _GAIL_OPEN_ORDER_STATUSES and not order.is_closed():
++        # still live on the exchange, including while a cancel request is pending
++        return web_interface_constants.GAIL_ORDER_STATE_OPEN
++    state = _gail_closed_order_state(order.status)
++    if state == web_interface_constants.GAIL_ORDER_STATE_UNKNOWN and order.is_closed():
++        return web_interface_constants.GAIL_ORDER_STATE_CLOSED
++    return state
++
++
++def _gail_trades_order_state(trades) -> str:
++    states = {_gail_closed_order_state(trade.status) for trade in trades}
++    for state in (
++        web_interface_constants.GAIL_ORDER_STATE_CANCELLED,
++        web_interface_constants.GAIL_ORDER_STATE_FILLED,
++        web_interface_constants.GAIL_ORDER_STATE_CLOSED,
++    ):
++        if state in states:
++            return state
++    return web_interface_constants.GAIL_ORDER_STATE_UNKNOWN
++
++
++def _gail_order_type_name(order_type) -> typing.Optional[str]:
++    if order_type is None:
++        return None
++    try:
++        return trading_personal_data.get_trade_order_type(order_type).value
++    except ValueError:
++        return order_type.name.lower()
++
++
++def _optional_positive_float(value) -> typing.Optional[float]:
++    return float(value) if value is not None and value > trading_constants.ZERO else None
++
++
++def _gail_order_status_reply(
++    order_id, exchange_manager, symbol, side, order_type, state, octobot_status,
++    price, amount, filled, average, timestamp, octobot_order_id, exchange_order_id,
++) -> GailOrderStatusReply:
++    average = average if filled > trading_constants.ZERO and average > trading_constants.ZERO else None
++    return {
++        "id": order_id,
++        "order_id": None if octobot_order_id is None else str(octobot_order_id),
++        "exchange_order_id": None if exchange_order_id is None else str(exchange_order_id),
++        "exchange": trading_api.get_exchange_name(exchange_manager),
++        "symbol": symbol,
++        "side": None if side is None else side.value,
++        "type": _gail_order_type_name(order_type),
++        "status": state,
++        "octobot_status": octobot_status.value,
++        "price": _optional_positive_float(price),
++        "amount": float(amount),
++        "filled": float(filled),
++        "remaining": float(max(amount - filled, trading_constants.ZERO)),
++        "average": None if average is None else float(average),
++        "cost": float(filled * average) if average is not None else 0.0,
++        "timestamp": float(timestamp) if timestamp else None,
++    }
++
++
++def _gail_live_order_status_reply(order_id, exchange_manager, order) -> GailOrderStatusReply:
++    return _gail_order_status_reply(
++        order_id, exchange_manager, order.symbol, order.side, order.order_type, _gail_order_state(order),
++        order.status, order.origin_price, order.origin_quantity, order.filled_quantity, order.filled_price,
++        order.creation_time, order.order_id, order.exchange_order_id,
++    )
++
++
++def _gail_trades_status_reply(order_id, exchange_manager, trades) -> GailOrderStatusReply:
++    # OctoBot records an order it closed as one trade carrying the order's own id: it holds the whole order,
++    # partial fills included. Fills fetched from the exchange have their own ids: add them up.
++    closing_trades = [trade for trade in trades if trade.trade_id == trade.origin_order_id]
++    if closing_trades:
++        trade = closing_trades[0]
++        filled = trade.executed_quantity
++        return _gail_order_status_reply(
++            order_id, exchange_manager, trade.symbol, trade.side, trade.trade_type,
++            _gail_closed_order_state(trade.status), trade.status, trade.origin_price,
++            trade.origin_quantity or filled, filled, trade.executed_price, trade.creation_time,
++            trade.origin_order_id, trade.exchange_order_id,
++        )
++    fills = [trade for trade in trades if trade.status is not trading_enums.OrderStatus.CANCELED]
++    filled = sum((trade.executed_quantity for trade in fills), trading_constants.ZERO)
++    cost = sum((trade.executed_quantity * trade.executed_price for trade in fills), trading_constants.ZERO)
++    trade = (fills or trades)[0]
++    return _gail_order_status_reply(
++        order_id, exchange_manager, trade.symbol, trade.side, trade.trade_type, _gail_trades_order_state(trades),
++        trade.status, trade.origin_price, filled, filled, cost / filled if filled else trading_constants.ZERO,
++        min(fill.creation_time for fill in (fills or trades)), None, trade.exchange_order_id,
++    )
++
++
++async def _async_get_gail_order(order_id: str) -> typing.Optional[GailOrderStatusReply]:
++    exchange_manager, order = _find_gail_order(order_id)
++    if order is not None:
++        return _gail_live_order_status_reply(order_id, exchange_manager, order)
++    exchange_manager, trades = _find_gail_order_trades(order_id)
++    if trades:
++        return _gail_trades_status_reply(order_id, exchange_manager, trades)
++    return None
++
++
++def get_gail_order(request_data) -> typing.Union[GailOrderStatusReply, GailOrderNotFoundReply]:
++    """
++    Read-only status of one order, from OctoBot's orders (open orders) or, once closed, its trades.
++    """
++    order_ids, is_list = parse_gail_order_ids(request_data)
++    if is_list:
++        raise errors.GailOrderRequestError("get_order takes a single order id")
++    order_id = order_ids[0]
++    # read in the bot loop: it is the one updating orders and trades
++    reply = interfaces_util.run_in_bot_main_loop(_async_get_gail_order(order_id))
++    if reply is None:
++        return {
++            "id": order_id,
++            "status": web_interface_constants.GAIL_ORDER_NOT_FOUND,
++            "detail": "OctoBot has no open order, closed order or trade with this id",
++        }
++    return reply
++
++
++def _gail_cancel_reply(
++    order_id, status, order_state, detail, exchange_manager=None, order=None
++) -> GailOrderCancelReply:
++    # order is an Order or a Trade (whose origin_order_id is its order's id)
++    octobot_order_id = None if order is None else getattr(order, "order_id", None) or order.origin_order_id
++    return {
++        "id": order_id,
++        "status": status,
++        "cancelled": status == web_interface_constants.GAIL_ORDER_CANCELLED,
++        "order_status": order_state,
++        "order_id": None if octobot_order_id is None else str(octobot_order_id),
++        "exchange_order_id": None if order is None or order.exchange_order_id is None
++        else str(order.exchange_order_id),
++        "exchange": None if exchange_manager is None else trading_api.get_exchange_name(exchange_manager),
++        "symbol": None if order is None else order.symbol,
++        "detail": detail,
++    }
++
++
++def _gail_untracked_order_cancel_reply(order_id: str) -> GailOrderCancelReply:
++    exchange_manager, trades = _find_gail_order_trades(order_id)
++    if trades:
++        state = _gail_trades_order_state(trades)
++        return _gail_cancel_reply(
++            order_id, web_interface_constants.GAIL_ORDER_NOT_FOUND, state,
++            f"This order is already {state}: nothing left to cancel", exchange_manager, trades[0],
++        )
++    return _gail_cancel_reply(
++        order_id, web_interface_constants.GAIL_ORDER_NOT_FOUND, web_interface_constants.GAIL_ORDER_STATE_UNKNOWN,
++        "OctoBot has no order with this id: nothing to cancel",
++    )
++
++
++async def _async_cancel_gail_order(order_id: str) -> GailOrderCancelReply:
++    exchange_manager, order = _find_gail_order(order_id)
++    if order is None:
++        return _gail_untracked_order_cancel_reply(order_id)
++    exchange_name = trading_api.get_exchange_name(exchange_manager)
++    if order.is_cancelling():
++        return _gail_cancel_reply(
++            order_id, web_interface_constants.GAIL_ORDER_CANCEL_PENDING, web_interface_constants.GAIL_ORDER_STATE_OPEN,
++            f"A cancel request for this order is already pending on {exchange_name}", exchange_manager, order,
++        )
++    state = _gail_order_state(order)
++    if state != web_interface_constants.GAIL_ORDER_STATE_OPEN:
++        return _gail_cancel_reply(
++            order_id, web_interface_constants.GAIL_ORDER_NOT_FOUND, state,
++            f"This order is already {state}: nothing left to cancel", exchange_manager, order,
++        )
++    logger = logging.get_logger("TradingModel")
++    try:
++        # cancel_order_with_id takes OctoBot's order id
++        cancelled, _ = await trading_api.cancel_order_with_id(
++            exchange_manager, order.order_id, wait_for_cancelling=True, force_if_disabled=True
++        )
++    except trading_errors.FilledOrderError as err:
++        return _gail_cancel_reply(
++            order_id, web_interface_constants.GAIL_ORDER_NOT_FOUND, web_interface_constants.GAIL_ORDER_STATE_FILLED,
++            f"This order filled before it could be cancelled: {err}", exchange_manager, order,
++        )
++    except trading_errors.ClosedOrderError as err:
++        return _gail_cancel_reply(
++            order_id, web_interface_constants.GAIL_ORDER_NOT_FOUND, web_interface_constants.GAIL_ORDER_STATE_CLOSED,
++            f"This order closed before it could be cancelled: {err}", exchange_manager, order,
++        )
++    except trading_errors.OrderNotFoundOnCancelError as err:
++        return _gail_cancel_reply(
++            order_id, web_interface_constants.GAIL_ORDER_NOT_FOUND, web_interface_constants.GAIL_ORDER_STATE_UNKNOWN,
++            f"{exchange_name} no longer has this order, it is probably filled or cancelled already: {err}",
++            exchange_manager, order,
++        )
++    except (trading_errors.OrderCancelError, trading_errors.UnexpectedExchangeSideOrderStateError) as err:
++        logger.warning(f"Gail cancel of order {order_id} on {exchange_name} failed: {err}")
++        return _gail_cancel_reply(
++            order_id, web_interface_constants.GAIL_ORDER_CANCEL_FAILED, _gail_order_state(order),
++            f"{exchange_name} could not cancel this order: {err.__class__.__name__} {err}", exchange_manager, order,
++        )
++    except Exception as err:
++        logger.exception(err, True, f"Error when cancelling Gail order {order_id} on {exchange_name}: {err}")
++        return _gail_cancel_reply(
++            order_id, web_interface_constants.GAIL_ORDER_CANCEL_FAILED, _gail_order_state(order),
++            f"OctoBot failed to cancel this order on {exchange_name}: {err.__class__.__name__} {err}",
++            exchange_manager, order,
++        )
++    if cancelled:
++        if order.is_cancelling():
++            return _gail_cancel_reply(
++                order_id, web_interface_constants.GAIL_ORDER_CANCEL_PENDING,
++                web_interface_constants.GAIL_ORDER_STATE_OPEN,
++                f"{exchange_name} accepted the cancel request but has not confirmed it yet", exchange_manager, order,
++            )
++        return _gail_cancel_reply(
++            order_id, web_interface_constants.GAIL_ORDER_CANCELLED, web_interface_constants.GAIL_ORDER_STATE_CANCELLED,
++            "Order cancelled", exchange_manager, order,
++        )
++    # the trader logs the reason of a cancel it could not do
++    state = _gail_order_state(order)
++    if state != web_interface_constants.GAIL_ORDER_STATE_OPEN:
++        return _gail_cancel_reply(
++            order_id, web_interface_constants.GAIL_ORDER_NOT_FOUND, state,
++            f"This order is already {state}: nothing left to cancel", exchange_manager, order,
++        )
++    return _gail_cancel_reply(
++        order_id, web_interface_constants.GAIL_ORDER_CANCEL_FAILED, state,
++        f"OctoBot could not cancel this order on {exchange_name}, see the OctoBot logs", exchange_manager, order,
++    )
++
++
++def _cancel_gail_order(order_id: str) -> GailOrderCancelReply:
++    try:
++        return interfaces_util.run_in_bot_main_loop(_async_cancel_gail_order(order_id))
++    except asyncio.TimeoutError:
++        # the bot loop may still complete this cancel: its outcome is unknown
++        return _gail_cancel_reply(
++            order_id, web_interface_constants.GAIL_ORDER_CANCEL_FAILED,
++            web_interface_constants.GAIL_ORDER_STATE_UNKNOWN,
++            "Cancelling this order timed out, its state is unknown: check it with get_order",
++        )
++
++
++def cancel_gail_orders(request_data) -> typing.Union[GailOrderCancelReply, list[GailOrderCancelReply]]:
++    """
++    Cancels one order (body {"id": ...}, {"order_id": ...} or a JSON string) or several (a list of those) by id.
++    :return: the order's result, or a list of each order's result for a list body
++    """
++    order_ids, is_list = parse_gail_order_ids(request_data)
++    replies = [_cancel_gail_order(order_id) for order_id in order_ids]
++    return replies if is_list else replies[0]
++
++
+ def get_all_orders_data():
+     return _get_dumped_data(*interfaces_util.get_all_open_orders(), _dump_order)
+ 
+diff --git a/packages/trading/octobot_trading/api/orders.py b/packages/trading/octobot_trading/api/orders.py
+index e8768c73b961df822b239159a5243cb18fa7bd57..6ecbe8c4c68d3b548af17b50493ccb6a019499c9 100644
+--- a/packages/trading/octobot_trading/api/orders.py
++++ b/packages/trading/octobot_trading/api/orders.py
+@@ -41,10 +41,12 @@ async def create_order(exchange_manager,
+                        wait_for_creation=True,
+                        creation_timeout=constants.INDIVIDUAL_ORDER_SYNC_TIMEOUT,
+                        force_if_disabled=True,
+-                       raise_all_creation_error=False
++                       raise_all_creation_error=False,
++                       exchange_creation_params: typing.Optional[dict] = None
+     ) -> personal_data.Order:
+     # Trader has no create_order_instance: orders are built by the order factory,
+     # whose prices and quantities are Decimals (floats break Order arithmetic).
++    # exchange_creation_params are sent to the exchange with the order (ex: {"postOnly": True}).
+     order = personal_data.create_order_instance(
+         trader=exchange_manager.trader,
+         order_type=order_type,
+@@ -52,6 +54,7 @@ async def create_order(exchange_manager,
+         current_price=_as_order_decimal(current_price),
+         quantity=_as_order_decimal(quantity),
+         price=_as_order_decimal(price),
++        exchange_creation_params=exchange_creation_params,
+     )
+     return await exchange_manager.trader.create_order(
+         order,
