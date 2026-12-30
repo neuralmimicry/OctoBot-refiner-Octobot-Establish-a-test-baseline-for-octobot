@@ -16,15 +16,12 @@ patches/0007-distribution-predecessor-merge.patch ai-team
 patches/0008-plan-manager-execution-plan-repair.patch ai-team
 patches/0009-profile-copy-import-guard.patch ai-team
 patches/0010-tentacles-temp-dir.patch ai-team
-patches/0011-node-web-task-output-compat.patch build
 patches/0012-gail-order-api.patch build
 patches/0013-gail-backtesting-catalog.patch build
 patches/0014-tentacles-fetching-timeout.patch build
 patches/0015-pants-ambiguity-by-source-root.patch build
 patches/0016-agents-instruction-value-normalizer.patch runtime-init
-patches/0017-trading-supported-elements-enums.patch runtime-init
 patches/0018-web-portfolio-api-compat.patch runtime-init
-patches/0019-web-node-distribution-helpers.patch runtime-init
 patches/0020-langchain-structured-output-fallback.patch site
 patches/0021-langchain-timeout-override.patch site
 patches/0022-gpt-timeout-max-tokens.patch site
@@ -42,7 +39,6 @@ patches/0033-web-interface-gail-route-tests.patch tests legacy-web-tests
 patches/0034-deterministic-updater-api-test.patch tests
 patches/0035-web-interface-gail-route-tests-modern-layout.patch tests modern-web-tests
 patches/0036-backtesting-pylint-database-exports.patch tests
-patches/0037-commons-html-content-type-guard.patch build
 patches/0038-backtesting-route-response-guard.patch site
 patches/0039-strict-gail-order-exchange.patch site
 patches/0040-strict-gail-order-exchange-test.patch tests
@@ -59,6 +55,5 @@ patches/0050-gail-order-exchange-minimum.patch build
 patches/0051-gail-order-exchange-minimum-test.patch tests
 patches/0052-gail-order-accepted-unconfirmed.patch build
 patches/0053-gail-order-accepted-unconfirmed-test.patch tests
-patches/0054-index-test-btc-price-band.patch tests
 patches/0055-gail-order-cancel-status.patch build
 patches/0056-gail-order-cancel-status-test.patch tests

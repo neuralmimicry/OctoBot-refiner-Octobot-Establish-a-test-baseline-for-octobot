@@ -13,12 +13,12 @@ Ansible task: Patch OctoBot GPT service timeout and default max tokens in active
  1 file changed, 4 insertions(+), 2 deletions(-)
 
 diff --git a/packages/tentacles/Services/Services_bases/gpt_service/gpt.py b/packages/tentacles/Services/Services_bases/gpt_service/gpt.py
-index 55d7e1c8b7f32be80455069b391356167fa24390..9a81190971ae9a352d320d1f26874bc170dc8b9a 100644
+index a2800a9f65a66f2b3dc0346de1cf81d18fa25028..716447fbf20de5648c87355368919518343e6920 100644
 --- a/packages/tentacles/Services/Services_bases/gpt_service/gpt.py
 +++ b/packages/tentacles/Services/Services_bases/gpt_service/gpt.py
 @@ -75,7 +75,8 @@ class LLMService(services.AbstractAIService):
  
-     DEFAULT_MODEL = "gpt-4o-mini"
+     DEFAULT_MODEL = "gpt-6-luna"
      NO_TOKEN_LIMIT_VALUE = -1
 -    HTTP_TIMEOUT = 300.0  # HTTP client timeout in seconds
 +    HTTP_TIMEOUT = float(os.getenv("LANGCHAIN_HTTP_TIMEOUT", "1200"))  # HTTP client timeout in seconds

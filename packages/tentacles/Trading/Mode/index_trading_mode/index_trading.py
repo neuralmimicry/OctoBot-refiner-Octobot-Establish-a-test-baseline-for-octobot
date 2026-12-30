@@ -31,6 +31,7 @@ import octobot_trading.enums as trading_enums
 import octobot_trading.errors as trading_errors
 import octobot_trading.modes as trading_modes
 import octobot_trading.util as trading_util
+import octobot_trading.exchanges.util.exchange_util as exchange_util
 import octobot_trading.personal_data as trading_personal_data
 import octobot_trading.signals as signals
 
@@ -148,6 +149,7 @@ class IndexTradingModeProducer(trading_modes.AbstractTradingModeProducer):
     REFERENCE_MARKET_RATIO = "reference_market_ratio"
     SYNCHRONIZATION_POLICY = "synchronization_policy"
     SELL_UNINDEXED_TRADED_COINS = "sell_unindexed_traded_coins"
+    USE_AVAILABLE_HOLDINGS_IN_HOLDINGS_RATIO = "use_available_holdings_in_holdings_ratio"
     INDEX_CONTENT = octobot_copy_constants.CONFIG_INDEX_CONTENT
     MIN_INDEXED_COINS = 1
 
@@ -333,10 +335,9 @@ class IndexTradingModeProducer(trading_modes.AbstractTradingModeProducer):
                 ]
             else:
                 # on spot, add coins with the reference market as quote currency to trade
-                added_pairs = [
-                    symbol_util.merge_currencies(coin, reference_market)
-                    for coin in self.trading_mode.indexed_coins
-                ]
+                added_pairs = IndexTradingMode._reference_market_trading_symbols(
+                    self.trading_mode.indexed_coins, reference_market
+                )
             self.logger.debug(f"Update traded symbol pair: {added_pairs}...")
             # TODO: remove the pairs when the coins are entirely removed from the index
             await self.exchange_manager.exchange_config.add_traded_symbols(added_pairs, [])
@@ -399,6 +400,7 @@ class IndexTradingMode(trading_modes.AbstractTradingMode):
         self.requires_initializing_appropriate_coins_distribution = False
         self.indexed_coins_prices = {}
         self.is_processing_rebalance = False
+        self.use_available_holdings_in_holdings_ratio = self._default_use_available_holdings_in_holdings_ratio()
         self.rebalance_actions_planner: octobot_copy.rebalancing.planner.HistoricalConfigurationRebalanceActionsPlanner = None # type: ignore
         if exchange_manager:
             self.rebalance_actions_planner = octobot_copy.rebalancing.planner.HistoricalConfigurationRebalanceActionsPlanner(
@@ -417,6 +419,7 @@ class IndexTradingMode(trading_modes.AbstractTradingMode):
             synchronization_policy=self.synchronization_policy,
             allow_skip_asset=self.allow_skip_asset,
             can_include_assets_in_open_orders_in_holdings_ratio=True,
+            use_available_holdings_in_holdings_ratio=self.use_available_holdings_in_holdings_ratio,
             raise_all_order_errors=False,
             get_config=lambda: self.trading_config,
             get_previous_config=lambda: self.previous_trading_config,
@@ -457,6 +460,9 @@ class IndexTradingMode(trading_modes.AbstractTradingMode):
         if self.rebalance_actions_planner is not None:
             self.rebalance_actions_planner.targeted_coins = value
 
+    def _default_use_available_holdings_in_holdings_ratio(self) -> bool:
+        return True
+
     def _sync_rebalance_planner(self) -> None:
         if self.rebalance_actions_planner is None:
             return
@@ -469,6 +475,7 @@ class IndexTradingMode(trading_modes.AbstractTradingMode):
             sell_untargeted_traded_coins=self.sell_unindexed_traded_coins,
             allow_skip_asset=self.allow_skip_asset,
             can_include_assets_in_open_orders_in_holdings_ratio=True,
+            use_available_holdings_in_holdings_ratio=self.use_available_holdings_in_holdings_ratio,
         )
 
     def init_user_inputs(self, inputs: dict) -> None:
@@ -589,6 +596,12 @@ class IndexTradingMode(trading_modes.AbstractTradingMode):
             self.allow_skip_asset, inputs,
             title="Allow skipping assets that don't meet minimum order size requirements instead of aborting portfolio rebalancing.",
         ))
+        self.use_available_holdings_in_holdings_ratio = bool(self.UI.user_input(
+            IndexTradingModeProducer.USE_AVAILABLE_HOLDINGS_IN_HOLDINGS_RATIO, commons_enums.UserInputTypes.BOOLEAN,
+            self._default_use_available_holdings_in_holdings_ratio(), inputs,
+            title="Use available holdings for index ratios when traded assets have locked balances (e.g. quote locked "
+                  "in open orders on other pairs). Ratios then match spendable funds.",
+        ))
         self.sell_unindexed_traded_coins = trading_config.get(
             IndexTradingModeProducer.SELL_UNINDEXED_TRADED_COINS,
             self.sell_unindexed_traded_coins
@@ -619,11 +632,25 @@ class IndexTradingMode(trading_modes.AbstractTradingMode):
             self.rebalance_actions_planner.update_distribution()
 
     @classmethod
+    def _reference_market_trading_symbols(cls, coins: list[str], reference_market: str) -> list[str]:
+        trading_symbols: list[str] = []
+        for coin in coins:
+            if symbol_util.is_same_coin(coin, reference_market):
+                continue
+            merged_symbol = symbol_util.merge_currencies(coin, reference_market)
+            if exchange_util.is_exchange_ticker_symbol(merged_symbol):
+                trading_symbols.append(merged_symbol)
+        return trading_symbols
+
+    @classmethod
     def get_tentacle_config_traded_symbols(cls, config: dict, reference_market: str) -> list:
-        return [
-            symbol_util.merge_currencies(asset[rebalancer_enums.DistributionKeys.NAME], reference_market)
-            for asset in (cls.get_ideal_distribution(config) or [])
-        ]
+        return cls._reference_market_trading_symbols(
+            [
+                asset[rebalancer_enums.DistributionKeys.NAME]
+                for asset in (cls.get_ideal_distribution(config) or [])
+            ],
+            reference_market,
+        )
 
     @classmethod
     def get_dsl_dependencies(
@@ -637,10 +664,9 @@ class IndexTradingMode(trading_modes.AbstractTradingMode):
         except (KeyError, TypeError):
             reference_market = commons_constants.DEFAULT_REFERENCE_MARKET
         symbols = cls.get_tentacle_config_traded_symbols(trading_config, reference_market) + (
-            [
-                symbol_util.merge_currencies(coin, reference_market)
-                for coin in previous_state.get(StateKeys.INDEXED_COINS.value, [])
-            ] if previous_state else []
+            cls._reference_market_trading_symbols(
+                previous_state.get(StateKeys.INDEXED_COINS.value, []), reference_market
+            ) if previous_state else []
         )
         return [trading_dsl.SymbolDependency(symbol=symbol) for symbol in list_util.deduplicate(symbols)]
 
