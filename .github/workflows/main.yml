@@ -634,6 +634,19 @@ jobs:
           test "$(cat "${runtime_tentacles}/.swarmhpc-baked-count")" -gt 0
           "${CONTAINER_RUNTIME}" exec -i "${CONTAINER_NAME}" python - \
             < neuralmimicry/image-tests/check_surface.py
+          "${CONTAINER_RUNTIME}" exec -i "${CONTAINER_NAME}" sh -c \
+            'cat > /tmp/check.py && PYTHONPATH=/octobot python /tmp/check.py' \
+            < neuralmimicry/image-tests/check_llm_address.py
+          # The stop signal must reach OctoBot: a killed container exits with 137.
+          "${CONTAINER_RUNTIME}" stop --time 60 "${CONTAINER_NAME}"
+          stop_code="$("${CONTAINER_RUNTIME}" inspect --format '{{.State.ExitCode}}' "${CONTAINER_NAME}")"
+          test "$stop_code" = 0
+          python3 -I -c '
+          import json, pathlib, sys
+          files = [f for f in pathlib.Path(sys.argv[1]).rglob("*.json") if f.stat().st_size]
+          for f in files: json.loads(f.read_text())
+          print(len(files), "saved JSON files are whole after the stop")
+          ' "$runtime_user"
           image_arch="$("${CONTAINER_RUNTIME}" image inspect --format '{{.Architecture}}' "${IMAGE}:${SHA}-${ARCH}")"
           test "${image_arch}" = "${ARCH}"
 

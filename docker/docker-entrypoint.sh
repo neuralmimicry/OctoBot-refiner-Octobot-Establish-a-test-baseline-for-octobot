@@ -33,5 +33,7 @@ bash tunnel.sh
 # Disable set -e 
 set +e
 
-# Start OctoBot using the installed console script
-OctoBot "$@"
+# Start OctoBot using the installed console script. exec makes it the container's
+# main process: a shell in front of it would not pass on the stop signal, and
+# OctoBot would be killed after the grace period instead of stopping cleanly.
+exec OctoBot "$@"
