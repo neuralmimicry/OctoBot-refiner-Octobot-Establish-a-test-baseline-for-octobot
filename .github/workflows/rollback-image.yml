@@ -1,0 +1,75 @@
+name: Rollback image (3.0.0-beta3)
+# Rebuilds the previously deployed image with its Python packages inside, so a
+# rollback needs no package index. Run by hand; it changes no other tag.
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  packages: write
+jobs:
+  build:
+    runs-on: [self-hosted, Linux, X64]
+    timeout-minutes: 60
+    env:
+      IMAGE: ghcr.io/neuralmimicry/octobot-refiner
+      BASE_DIGEST: sha256:0d540bd194e4efaefbaeedac7a85fad30f7eb9afdeb003e8c299dfda062deb60
+      TAG: rollback-3.0.0-beta3-${{ github.sha }}
+    steps:
+      - name: Set up checksum-pinned Git LFS
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/git-lfs-linux-amd64-v3.8.0.tar.gz"
+          curl --fail --location --retry 3 \
+            https://github.com/git-lfs/git-lfs/releases/download/v3.8.0/git-lfs-linux-amd64-v3.8.0.tar.gz \
+            --output "$archive"
+          echo "e455e00f15d9b95661b8d53498ffb0c3367962cf1ec73c31ab7369516cd6ab8d  $archive" | sha256sum --check
+          mkdir -p "$RUNNER_TEMP/git-lfs"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/git-lfs"
+          git_lfs_bin="$(find "$RUNNER_TEMP/git-lfs" -type f -name git-lfs -perm -111 -print -quit)"
+          test -n "$git_lfs_bin"
+          dirname "$git_lfs_bin" >> "$GITHUB_PATH"
+      - uses: actions/checkout@v6
+        with:
+          sparse-checkout: neuralmimicry
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13.x"
+      - name: Prepare isolated container storage and runtime
+        run: neuralmimicry/ci-podman.sh --prepare
+      - name: Log in to GHCR
+        env:
+          REGISTRY_TOKEN: ${{ secrets.GHCR_BOOTSTRAP_TOKEN || secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          test -n "$REGISTRY_TOKEN"
+          printf '%s' "$REGISTRY_TOKEN" | "$CONTAINER_RUNTIME" login \
+            --authfile "$REGISTRY_AUTH_FILE" --username "$GITHUB_ACTOR" --password-stdin ghcr.io
+      - name: Build both architectures
+        run: |
+          set -euo pipefail
+          context="$(mktemp -d "$RUNNER_TEMP/rollback.XXXXXX")"
+          neuralmimicry/rollback/prepare-context.sh "$context" python
+          "$CONTAINER_RUNTIME" manifest create "$IMAGE:$TAG"
+          for arch in amd64 arm64; do
+            "$CONTAINER_RUNTIME" build --platform "linux/$arch" --build-arg TARGETARCH="$arch" \
+              --build-arg BASE_IMAGE="$IMAGE@$BASE_DIGEST" --authfile "$REGISTRY_AUTH_FILE" \
+              --tag "$IMAGE:$TAG-$arch" "$context"
+            "$CONTAINER_RUNTIME" manifest add "$IMAGE:$TAG" "containers-storage:$IMAGE:$TAG-$arch"
+          done
+      - name: Import the packages without a network
+        run: |
+          set -euo pipefail
+          "$CONTAINER_RUNTIME" run --rm --network none --entrypoint python "$IMAGE:$TAG-amd64" -c '
+          import langchain_openai, openai, websockets
+          for module in (langchain_openai, openai, websockets):
+              assert module.__file__.startswith("/opt/octobot-python/"), module.__file__
+          print("langchain-openai loads from the image")'
+      - name: Publish the index
+        run: |
+          set -euo pipefail
+          "$CONTAINER_RUNTIME" manifest push --all --authfile "$REGISTRY_AUTH_FILE" \
+            --digestfile "$RUNNER_TEMP/rollback.digest" "$IMAGE:$TAG" "docker://$IMAGE:$TAG"
+          echo "Rollback image: $IMAGE@$(cat "$RUNNER_TEMP/rollback.digest")" >> "$GITHUB_STEP_SUMMARY"
+      - name: Remove only this job's private container store
+        if: always() && env.CONDUCTOR_PODMAN_ROOT != ''
+        run: neuralmimicry/ci-podman.sh --cleanup

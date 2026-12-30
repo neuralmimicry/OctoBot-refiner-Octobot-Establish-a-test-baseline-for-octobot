@@ -7,19 +7,36 @@ permissions:
   contents: read
 jobs:
   current-release:
-    runs-on: ubuntu-24.04
+    name: Upstream release is the reviewed one
+    runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@v6
+      # The signal is this run: red while upstream has a stable release this
+      # fork does not carry, with both versions in the summary and annotation.
+      # "releases/latest" never returns a prerelease or a draft.
       - name: Compare the reviewed fork release with upstream
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          declared=$(sed -n 's/^release=//p' neuralmimicry/octobot-overlay/UPSTREAM)
+          declared=$(gh api "repos/${GITHUB_REPOSITORY}/contents/neuralmimicry/octobot-overlay/UPSTREAM?ref=${GITHUB_SHA}" \
+            -H 'Accept: application/vnd.github.raw' | sed -n 's/^release=//p')
           latest=$(gh api repos/Drakkar-Software/OctoBot/releases/latest --jq .tag_name)
-          printf 'Reviewed fork release: %s; upstream latest release: %s\n' "$declared" "$latest"
-          [[ -n "$declared" && "$declared" == "$latest" ]] || {
-            echo '::error::Review and test the newer upstream release before the next production redeployment.'
+          version='^[0-9]+(\.[0-9]+)+([-+.][0-9A-Za-z.]+)?$'
+          [[ "$declared" =~ $version && "$latest" =~ $version ]] || {
+            echo '::error::Could not read a valid reviewed and upstream version.'
+            exit 1
+          }
+          status=current
+          [[ "$declared" == "$latest" ]] || status=behind
+          {
+            echo '### Upstream OctoBot release'
+            echo
+            echo "| reviewed | upstream latest | status |"
+            echo "|---|---|---|"
+            echo "| ${declared} | ${latest} | ${status} |"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          [[ "$status" == current ]] || {
+            echo "::error title=Upstream OctoBot ${latest} is available::This fork carries ${declared}. Review, test and merge ${latest}."
             exit 1
           }

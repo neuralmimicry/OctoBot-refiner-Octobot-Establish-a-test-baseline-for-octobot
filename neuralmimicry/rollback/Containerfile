@@ -1,0 +1,8 @@
+# The 3.0.0-beta3 image plus the exact Python packages its deployment used to
+# download at every start. They keep their own directory in front of the image's
+# packages, as before, so a rollback runs the same code without a package index.
+ARG BASE_IMAGE
+FROM ${BASE_IMAGE}
+ARG TARGETARCH
+COPY python-${TARGETARCH}/ /opt/octobot-python/
+ENV PYTHONPATH=/opt/octobot-python
