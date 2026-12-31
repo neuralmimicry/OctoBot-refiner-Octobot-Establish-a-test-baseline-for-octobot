@@ -34,6 +34,21 @@ class TestReviewedPolicyExemptions(unittest.TestCase):
         )
         self.assertIn("diff.no_bare_except", {violation.rule_id for violation in violations})
 
+    def test_only_the_two_image_builds_may_install_packages(self):
+        policy = config_loader.load_policy()
+        snippet = "pip install unexpected-library"
+        for path in ("Dockerfile", "neuralmimicry/rollback/prepare-context.sh"):
+            with self.subTest(path=path):
+                violations = layer_diff.run(added_line(path, snippet), policy)
+                self.assertNotIn("diff.no_pip_install", {violation.rule_id for violation in violations})
+        for path in (
+            "docker/docker-entrypoint.sh", "docker/Dockerfile", "start.py",
+            "neuralmimicry/rollback/check_packages.py", "neuralmimicry/python/verify_lock.py",
+        ):
+            with self.subTest(path=path):
+                violations = layer_diff.run(added_line(path, snippet), policy)
+                self.assertIn("diff.no_pip_install", {violation.rule_id for violation in violations})
+
     def test_only_the_existing_placeholder_template_is_exempt_from_dotenv_deny(self):
         policy = config_loader.load_policy()
         violations = layer_path.run([

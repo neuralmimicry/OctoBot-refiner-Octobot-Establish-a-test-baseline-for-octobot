@@ -97,7 +97,7 @@ index 0000000000000000000000000000000000000000..5aff57f99e9352073bab54e1383e0c03
 +def test_file_is_whole_after_kill(kind, tmp_path):
 +    path = tmp_path / "state.json"
 +    script = textwrap.dedent(WRITERS[kind]) + textwrap.dedent(KILLED_WRITE)
-+    process = subprocess.run([sys.executable, "-c", script, str(path)], stderr=subprocess.PIPE, check=False)
++    process = subprocess.run([sys.executable, "-c", script, str(path)], capture_output=True, check=False)
 +    assert process.returncode == -signal.SIGKILL, process.stderr
 +    content = json_util.read_file(str(path))
 +    rows = content["rows"] if kind == "safe_dump" else content["table"]["1"]["rows"]
