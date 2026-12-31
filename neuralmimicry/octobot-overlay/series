@@ -57,3 +57,6 @@ patches/0052-gail-order-accepted-unconfirmed.patch build
 patches/0053-gail-order-accepted-unconfirmed-test.patch tests
 patches/0055-gail-order-cancel-status.patch build
 patches/0056-gail-order-cancel-status-test.patch tests
+patches/0057-gail-contract-test.patch tests
+patches/0058-whole-state-files.patch build
+patches/0059-whole-state-files-test.patch tests

@@ -1,0 +1,348 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NeuralMimicry overlay <overlay@neuralmimicry.ai>
+Date: Wed, 30 Dec 2026 20:00:00 +0000
+Subject: [PATCH] test the web routes Gail trades through
+
+Tag: tests
+Ansible task: none
+
+Gail is the only source of orders and reads its market data, portfolio and
+order states over these routes. The test pins the paths, the parameters, the
+reply fields and the refusal codes, on a faked bot, so that an upstream
+upgrade that changes one of them fails here and not in production. The same
+file passes on the previous release (3.0.0-beta3).
+
+---
+ .../tests/test_neuralmimicry_gail_contract.py      | 324 +++++++++++++++++++++
+ 1 file changed, 324 insertions(+)
+
+diff --git a/packages/tentacles/Services/Interfaces/web_interface/tests/test_neuralmimicry_gail_contract.py b/packages/tentacles/Services/Interfaces/web_interface/tests/test_neuralmimicry_gail_contract.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..3ec9e6fd714e6c5c0696b026f4a85e6327413499
+--- /dev/null
++++ b/packages/tentacles/Services/Interfaces/web_interface/tests/test_neuralmimicry_gail_contract.py
+@@ -0,0 +1,324 @@
++#  NeuralMimicry overlay: the HTTP contract Gail relies on, over the real web
++#  interface with a simulated exchange. The same file passes on 3.0.0-beta3 and
++#  on 3.0.0: a field, type, status or page layout Gail reads cannot change
++#  unnoticed in an upgrade.
++#
++#  This library is free software; you can redistribute it and/or
++#  modify it under the terms of the GNU Lesser General Public
++#  License as published by the Free Software Foundation; either
++#  version 3.0 of the License, or (at your option) any later version.
++import contextlib
++import decimal
++import json
++import os
++import re
++import typing
++import urllib.parse
++
++import pytest
++
++import async_channel.util as channel_util
++import octobot.enums
++import octobot_backtesting.api as backtesting_api
++import octobot_commons.constants as commons_constants
++import octobot_commons.tests.test_config as test_config
++import octobot_services.interfaces as interfaces
++import octobot_tentacles_manager.api as tentacles_manager_api
++import octobot_trading.api as trading_api
++import octobot_trading.exchange_channel as exchanges_channel
++import octobot_trading.exchanges as exchanges
++
++import tentacles.Services.Interfaces.web_interface.tests as web_interface_tests
++import tentacles.Services.Interfaces.web_interface.tests.models.distributions.distribution_tester \
++    as distribution_tester
++import tests.test_utils.config as test_utils_config
++import tests.test_utils.test_exchanges as test_exchanges
++
++
++pytestmark = pytest.mark.asyncio
++
++EXCHANGE = "binance"
++SYMBOL = "BTC/USDT"
++MARK_PRICE = decimal.Decimal("1000")
++NUMBER = (int, float)
++OPTIONAL_STRING = (str, type(None))
++# Orders and trades carry their amounts as text: Gail reads both, but only if they parse
++AMOUNT = "amount"
++OPTIONAL_AMOUNT = "optional amount"
++
++ORDER = {
++    "id": str, "symbol": str, "type": str, "price": AMOUNT, "amount": AMOUNT, "exchange": str,
++    "date": str, "time": NUMBER, "cost": AMOUNT, "market": str, "SoR": str,
++}
++TRADE = {
++    "id": str, "symbol": str, "type": str, "price": AMOUNT, "amount": AMOUNT, "exchange": str,
++    "date": str, "time": NUMBER, "cost": AMOUNT, "ref_market_cost": OPTIONAL_AMOUNT, "market": str,
++    "fee_cost": AMOUNT, "fee_currency": str, "SoR": str,
++}
++CREATED_ORDER = {
++    "id": str, "order_id": str, "symbol": str, "side": str, "exchange": str, "type": str, "status": str,
++}
++ORDER_STATUS = {
++    "id": str, "order_id": str, "exchange_order_id": OPTIONAL_STRING, "symbol": str, "side": str,
++    "type": OPTIONAL_STRING, "exchange": str, "status": str,
++}
++HOLDING = {"total": NUMBER, "free": NUMBER, "locked": NUMBER}
++# These need more of a running bot than this test has: the route and its method must exist
++OTHER_ROUTES = (
++    ("GET", "/api/market/candles"),
++    ("GET", "/dashboard/watched_symbol/<symbol>"),
++    ("GET", "/dashboard/currency_price_graph_update/<exchange_id>/<symbol>/<time_frame>/<mode>"),
++    ("GET", "/data_collector"), ("POST", "/data_collector"), ("POST", "/backtesting"),
++    ("POST", "/watched_symbols"), ("POST", "/api/user_command"), ("POST", "/commands/<cmd>"),
++)
++
++
++def _assert_shape(value: typing.Any, shape: typing.Any, path: str) -> None:
++    """Every expected field is there with its type; more fields are allowed."""
++    if isinstance(shape, dict):
++        assert isinstance(value, dict), f"{path}: {value!r} is not an object"
++        for key, sub_shape in shape.items():
++            assert key in value, f"{path}.{key} is missing from {sorted(value)}"
++            _assert_shape(value[key], sub_shape, f"{path}.{key}")
++    elif isinstance(shape, list):
++        assert isinstance(value, list) and value, f"{path}: {value!r} is not a filled list"
++        for index, item in enumerate(value):
++            _assert_shape(item, shape[0], f"{path}[{index}]")
++    elif shape in (AMOUNT, OPTIONAL_AMOUNT):
++        if value is not None or shape == AMOUNT:
++            assert isinstance(value, (str, int, float)) and not isinstance(value, bool), f"{path}: {value!r}"
++            assert decimal.Decimal(str(value)).is_finite(), f"{path}: {value!r} is not an amount"
++    else:
++        types = shape if isinstance(shape, tuple) else (shape,)
++        assert isinstance(value, types), f"{path}: {value!r} is not {types}"
++        assert not isinstance(value, bool) or bool in types, f"{path}: unexpected boolean"
++
++
++class _GailClient:
++    """The requests Gail sends (gail src/trading/octobot.rs)."""
++
++    def __init__(self, session, port):
++        self._session = session
++        self._base_url = f"{distribution_tester.LOCAL_HOST_URL}{port}"
++
++    async def request(self, method: str, path: str, body=None) -> tuple[int, str]:
++        async with self._session.request(method, f"{self._base_url}{path}", json=body) as response:
++            return response.status, await response.text()
++
++    async def json(self, method: str, path: str, body=None, status: int = 200) -> typing.Any:
++        reply_status, text = await self.request(method, path, body)
++        assert reply_status == status, f"{method} {path}: {reply_status} {text[:300]}"
++        return json.loads(text)
++
++    async def refused(self, path: str, status: int) -> None:
++        """A refused market read: Gail reads the status, the reason is plain text."""
++        reply_status, text = await self.request("GET", path)
++        assert reply_status == status, f"{path}: {reply_status} {text[:300]}"
++        assert text.strip(), f"{path}: no reason given"
++
++
++@contextlib.asynccontextmanager
++async def _simulated_exchange_manager():
++    tentacles_manager_api.reload_tentacle_info()
++    config = test_config.load_test_config()
++    config[commons_constants.CONFIG_SIMULATOR][commons_constants.CONFIG_STARTING_PORTFOLIO].update(
++        {"USDT": 2000.0, "BTC": 1.0}
++    )
++    exchange_manager = test_exchanges.get_test_exchange_manager(config, EXCHANGE)
++    exchange_manager.tentacles_setup_config = test_utils_config.get_tentacles_setup_config()
++    exchange_manager.is_simulated = True
++    exchange_manager.is_backtesting = True
++    exchange_manager.use_cached_markets = False
++    backtesting = await backtesting_api.initialize_backtesting(
++        config,
++        exchange_ids=[exchange_manager.id],
++        matrix_id=None,
++        data_files=[os.path.join(test_config.TEST_CONFIG_FOLDER,
++                                 "AbstractExchangeHistoryCollector_1586017993.616272.data")])
++    exchange_manager.exchange = exchanges.ExchangeSimulator(exchange_manager.config, exchange_manager, backtesting)
++    try:
++        await exchange_manager.exchange.initialize()
++        for channel_type in (exchanges_channel.ExchangeChannel, exchanges_channel.TimeFrameExchangeChannel):
++            await channel_util.create_all_subclasses_channel(
++                channel_type, exchanges_channel.set_chan, exchange_manager=exchange_manager
++            )
++        trader = exchanges.TraderSimulator(config, exchange_manager)
++        await trader.initialize()
++        trading_api.force_set_mark_price(exchange_manager, SYMBOL, MARK_PRICE)
++        exchange_manager.exchange_config.traded_symbol_pairs = [SYMBOL]
++        # the web routes look the exchange up by id; exchange_manager.stop() removes it again
++        exchanges.Exchanges.instance().add_exchange(exchange_manager, None)
++        yield exchange_manager
++    finally:
++        for importer in backtesting_api.get_importers(exchange_manager.exchange.backtesting):
++            await backtesting_api.stop_importer(importer)
++        await exchange_manager.exchange.backtesting.stop()
++        await exchange_manager.stop()
++
++
++@contextlib.asynccontextmanager
++async def _gail(monkeypatch):
++    # The bot of the web interface tests has no exchange: hand it the simulated one.
++    async with _simulated_exchange_manager() as exchange_manager:
++        distribution = octobot.enums.OctoBotDistribution.DEFAULT
++        async with web_interface_tests.get_web_interface(False, distribution) as web_interface_instance:
++            monkeypatch.setattr(interfaces.AbstractInterface, "get_exchange_managers", lambda: [exchange_manager])
++            monkeypatch.setattr(trading_api, "get_is_backtesting", lambda _: False)
++            async with distribution_tester._distribution_test_client_session() as session:
++                yield _GailClient(session, web_interface_instance.port), exchange_manager
++
++
++def _market_order(side="buy", amount_usd=25.0, symbol=SYMBOL):
++    return {"exchange": EXCHANGE, "symbol": symbol, "side": side, "type": "market", "order_type": "market",
++            "amount": amount_usd, "amount_usd": amount_usd, "price": None}
++
++
++def _limit_order(price=900.0, quantity=0.05):
++    return {"exchange": EXCHANGE, "symbol": SYMBOL, "side": "buy", "type": "limit", "order_type": "limit",
++            "quantity": quantity, "price": price}
++
++
++async def test_status_portfolio_and_exchange_reads(monkeypatch):
++    async with _gail(monkeypatch) as (gail, exchange_manager):
++        assert "Running" in await gail.json("GET", "/api/ping")
++        # no bot is started here: the image checks look at the version itself
++        assert isinstance(await gail.json("GET", "/api/version"), str)
++
++        portfolio = await gail.json("GET", "/api/portfolio")
++        _assert_shape(portfolio, {
++            currency: {**HOLDING, "exchanges": {EXCHANGE: HOLDING}} for currency in ("USDT", "BTC")
++        }, "portfolio")
++
++        _assert_shape(await gail.json("GET", "/api/exchanges"), [{
++            "name": str, "exchange": str, "id": str, "exchange_id": str, "enabled": bool, "trading": bool,
++            "symbols": [str],
++        }], "exchanges")
++        details = await gail.json("GET", "/api/first_exchange_details")
++        _assert_shape(details, {"exchange_name": str, "exchange_id": str}, "first_exchange_details")
++        assert details["exchange_id"] == exchange_manager.id
++
++        assert isinstance(await gail.json("GET", "/api/get_config_currency"), (dict, list))
++        assert isinstance(await gail.json("GET", f"/api/get_all_symbols/{EXCHANGE}"), list)
++        assert isinstance(await gail.json("GET", "/api/currency_list"), list)
++        _assert_shape(await gail.json("GET", "/api/historical_portfolio_value?currency=USDT"),
++                      [{"time": NUMBER, "value": AMOUNT}], "historical value")
++        _assert_shape(await gail.json("GET", "/api/logs?limit=5"),
++                      {"logs": (list,), "notifications": (list,), "count": int}, "logs")
++        assert await gail.json("GET", "/api/orders") == []
++        assert await gail.json("GET", "/api/trades") == []
++
++
++async def test_market_reads(monkeypatch):
++    async with _gail(monkeypatch) as (gail, _):
++        _assert_shape(await gail.json("GET", f"/api/market/ticker?exchange={EXCHANGE}&symbol={SYMBOL}"), {
++            "exchange": str, "exchange_id": str, "symbol": str, "last": NUMBER, "close": NUMBER,
++            "price": NUMBER, "mark_price": NUMBER, "timestamp": NUMBER,
++        }, "ticker")
++        await gail.refused("/api/market/ticker?exchange=unknown&symbol=BTC/USDT", 404)
++        await gail.refused(f"/api/market/ticker?exchange={EXCHANGE}", 404)
++        await gail.refused(f"/api/market/candles?exchange={EXCHANGE}", 400)
++        await gail.refused("/api/market/candles?exchange=unknown&symbol=BTC/USDT", 404)
++
++        assert isinstance(await gail.json("GET", "/dashboard/first_symbol"), dict)
++
++
++async def test_other_routes_are_registered():
++    distribution = octobot.enums.OctoBotDistribution.DEFAULT
++    async with web_interface_tests.get_web_interface(False, distribution) as web_interface_instance:
++        registered = {
++            (method, rule.rule)
++            for rule in web_interface_instance.server_instance.url_map.iter_rules() for method in rule.methods
++        }
++        assert not [route for route in OTHER_ROUTES if route not in registered]
++
++
++async def test_market_order_replies_and_history(monkeypatch):
++    async with _gail(monkeypatch) as (gail, _):
++        created = await gail.json("POST", "/api/orders?action=create_order", _market_order())
++        _assert_shape(created, CREATED_ORDER, "created")
++        assert created["order_id"] == created["id"]
++        assert (created["side"], created["type"], created["symbol"]) == ("buy", "BUY MARKET", SYMBOL)
++
++        trades = await gail.json("GET", "/api/trades")
++        _assert_shape(trades, [TRADE], "trades")
++        assert [float(trade["amount"]) for trade in trades] == [0.025]
++        status = await gail.json("GET", f"/api/orders?action=get_order&id={created['id']}")
++        _assert_shape(status, ORDER_STATUS, "order status")
++        assert status["status"] == "filled"
++
++        batch = await gail.json("POST", "/api/orders?action=create_orders", [_market_order("sell", 20.0)])
++        _assert_shape(batch, [CREATED_ORDER], "batch")
++
++
++async def test_limit_order_lifecycle(monkeypatch):
++    async with _gail(monkeypatch) as (gail, _):
++        created = await gail.json("POST", "/api/orders?action=create_order", _limit_order())
++        _assert_shape(created, CREATED_ORDER, "created")
++        open_orders = await gail.json("GET", "/api/orders")
++        _assert_shape(open_orders, [ORDER], "open orders")
++        assert [order["id"] for order in open_orders] == [created["id"]]
++        status = await gail.json("GET", f"/api/orders?action=get_order&id={created['id']}")
++        assert status["status"] == "open"
++
++        cancelled = await gail.json("POST", "/api/orders?action=cancel_order", {"id": created["id"]})
++        _assert_shape(cancelled, {"id": str, "status": str}, "cancelled")
++        assert cancelled["status"] == "cancelled"
++        assert await gail.json("GET", "/api/orders") == []
++
++
++async def test_order_refusals(monkeypatch):
++    async with _gail(monkeypatch) as (gail, _):
++        for path, body, status in (
++            ("create_order", _market_order(side="hold"), 400),
++            ("create_order", {**_market_order(), "exchange": "unknown"}, 400),
++        ):
++            reply_status, text = await gail.request("POST", f"/api/orders?action={path}", body)
++            assert reply_status == status, text
++        invalid = await gail.json("POST", "/api/orders?action=cancel_order", {}, status=400)
++        _assert_shape(invalid, {"status": str, "error": str}, "invalid request")
++        assert invalid["status"] == "invalid_request"
++        missing = await gail.json("GET", "/api/orders?action=get_order&id=missing", status=404)
++        assert missing["status"] == "not_found"
++        missing = await gail.json("POST", "/api/orders?action=cancel_order", {"id": "missing"}, status=404)
++        assert missing["status"] == "not_found"
++        assert await gail.json("GET", "/api/trades") == []
++
++
++async def test_configuration_and_backtesting_replies(monkeypatch):
++    async with _gail(monkeypatch) as (gail, _):
++        await gail.json("POST", "/api/refresh_portfolio")
++        currencies = {"Bitcoin": {"enabled": True, "pairs": [SYMBOL]}}
++        status, text = await gail.request(
++            "POST", "/api/set_config_currency", {"action": "update", "currencies": currencies}
++        )
++        assert status == 200, text
++        files = await gail.json("GET", "/backtesting?update_type=backtesting_data_files&source=backtesting")
++        assert isinstance(files, (list, dict))
++        report = await gail.json("GET", "/backtesting?update_type=backtesting_report&source=backtesting")
++        assert isinstance(report, dict)
++        assert (await gail.request("GET", "/backtesting_run_id"))[0] == 200
++
++
++async def test_pages_gail_parses(monkeypatch):
++    async with _gail(monkeypatch) as (gail, exchange_manager):
++        await gail.json("POST", "/api/orders?action=create_order", _limit_order())
++        status, page = await gail.request("GET", "/portfolio")
++        assert status == 200
++        rows = {}
++        for row in re.findall(r"<tr[^>]*>(.*?)</tr>", page, re.DOTALL):
++            cells = [re.sub(r"<[^>]+>", " ", cell).split() for cell in re.findall(r"<td[^>]*>(.*?)</td>", row, re.DOTALL)]
++            if len(cells) >= 5:
++                rows[cells[0][0]] = cells
++        # asset, total, value, free, locked: the columns parse_portfolio_html reads by position
++        for currency in ("USDT", "BTC"):
++            assert currency in rows, page[:500]
++            for column in (1, 3, 4):
++                float(rows[currency][column][0].replace(",", ""))
++        assert float(rows["USDT"][4][0]) == 45.0
++
++        status, page = await gail.request("GET", "/trading")
++        assert status == 200
++        links = re.findall(r"""<a[^>]+href\s*=\s*["']([^"']*symbol_market_status\?[^"']*)["']""", page)
++        assert any(
++            exchange_manager.id in urllib.parse.unquote_plus(link) and "symbol=" in link for link in links
++        ), links
