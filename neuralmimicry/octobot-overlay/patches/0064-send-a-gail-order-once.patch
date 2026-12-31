@@ -1,0 +1,721 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NeuralMimicry overlay <overlay@neuralmimicry.ai>
+Date: Thu, 31 Dec 2026 16:00:00 +0000
+Subject: [PATCH] send a Gail order once
+
+Tag: build
+Ansible task: none
+
+An exchange can take an order and still answer with an error. OctoBot sent the
+order again after such an answer, so it could be filled twice. When the exchange
+refused the second one, the reply said that no order was created.
+
+An order of the order routes is now sent once. The choice is an argument of that
+one call: orders of other callers and the loading of the markets keep their
+second try. After a refusal the market rules are still read again, for the next
+order and for the limits in the reply.
+
+Only answers the exchange documents as a refusal of the order are reported as
+"not created" (422): below the minimum, and maker only but would be filled. They
+are closed lists, never a ccxt error class. An answer counts by its documented
+code and text. ccxt drops the code of the maker only refusal: there the whole
+message must be equal to the documented text, on that one exchange, for an order
+that was sent as maker only. Any other error after the order was handed over is
+answered with 500 and a fixed text, never with a 4xx. An accepted order whose exchange id
+is known is always answered with that id, and its reply no longer contains the
+name or the text of the error behind it.
+
+Missing funds, missing permission and unknown symbols stay at 500 for now. They
+are refusals too, but Gail sends an order again in another form after a 4xx it
+does not know. Condition for making them a 4xx: Gail tries another form only when
+the answer says that the route or the form is not known.
+
+A batch ends at the first order with an unknown outcome. The reply names the
+orders created before it and says how many were not sent.
+
+---
+ .../Interfaces/web_interface/api/trading.py        |  32 +++-
+ .../Services/Interfaces/web_interface/constants.py |  10 ++
+ .../Services/Interfaces/web_interface/errors.py    |  17 +++
+ .../Interfaces/web_interface/models/__init__.py    |   2 +
+ .../Interfaces/web_interface/models/trading.py     | 167 ++++++++++++++++-----
+ .../Trading/Exchange/kucoin/kucoin_exchange.py     |   4 +-
+ .../tentacles/Trading/Exchange/okx/okx_exchange.py |   4 +-
+ packages/trading/octobot_trading/api/orders.py     |   7 +-
+ packages/trading/octobot_trading/constants.py      |  38 ++++-
+ .../octobot_trading/exchanges/abstract_exchange.py |   3 +-
+ .../octobot_trading/exchanges/traders/trader.py    |  15 +-
+ .../exchanges/types/rest_exchange.py               |  26 +++-
+ 12 files changed, 259 insertions(+), 66 deletions(-)
+
+diff --git a/packages/tentacles/Services/Interfaces/web_interface/api/trading.py b/packages/tentacles/Services/Interfaces/web_interface/api/trading.py
+index 5e43871d34ce07a4e3bc59d20f3e056dec99c34c..8f26b94c6dfe68d5aa530e4c931754bcf0b6ab2a 100644
+--- a/packages/tentacles/Services/Interfaces/web_interface/api/trading.py
++++ b/packages/tentacles/Services/Interfaces/web_interface/api/trading.py
+@@ -17,6 +17,7 @@ import flask
+ import decimal
+ import datetime
+ 
++import octobot_commons.logging as logging
+ import octobot_services.interfaces.util as interfaces_util
+ import tentacles.Services.Interfaces.web_interface as web_interface
+ import tentacles.Services.Interfaces.web_interface.util as util
+@@ -119,6 +120,23 @@ def _gail_order_status(request_data):
+     return flask.jsonify(reply), 404 if reply["status"] == web_interface_constants.GAIL_ORDER_NOT_FOUND else 200
+ 
+ 
++def _gail_created_orders(result):
++    """
++    The exchange has these orders: whatever happens here, the reply carries their ids and is never a refusal.
++    """
++    orders = result if isinstance(result, list) else [result]
++    # 202: the exchange has the order but OctoBot could not confirm it
++    unconfirmed = any(
++        order.get("status") == web_interface_constants.GAIL_ORDER_STATUS_ACCEPTED_UNCONFIRMED for order in orders
++    )
++    try:
++        return flask.jsonify(result), 202 if unconfirmed else 200
++    except Exception as err:
++        logging.get_logger("TradingApi").exception(err, True, f"Can't send the reply to a created Gail order: {err}")
++        replies = [models.get_gail_accepted_order_reply(order) for order in orders]
++        return flask.jsonify(replies if isinstance(result, list) else replies[0]), 202
++
++
+ def register(blueprint):
+     market_history.register(blueprint, _get_exchange_manager)
+ 
+@@ -192,12 +210,11 @@ def register(blueprint):
+                     # the exchange did not and will not create this order: a definite refusal
+                     return flask.jsonify(err.reply), 422
+                 except ValueError as err:
++                    # only for an order that was not sent: see models.GailOrderAttempt
+                     return util.get_rest_reply(str(err), 400)
+                 except RuntimeError as err:
+                     return util.get_rest_reply(str(err), 500)
+-                if result.get("status") == web_interface_constants.GAIL_ORDER_STATUS_ACCEPTED_UNCONFIRMED:
+-                    # the exchange has the order but OctoBot could not confirm it
+-                    return flask.jsonify(result), 202
++                return _gail_created_orders(result)
+             elif action == "create_orders":
+                 try:
+                     result = models.create_orders(request_data)
+@@ -205,14 +222,13 @@ def register(blueprint):
+                     # the exchange did not and will not create this order: a definite refusal
+                     return flask.jsonify(err.reply), 422
+                 except ValueError as err:
++                    # only for a batch of which nothing was sent
+                     return util.get_rest_reply(str(err), 400)
++                except errors.GailOrderBatchStopped as err:
++                    return flask.jsonify(err.reply), 500
+                 except RuntimeError as err:
+                     return util.get_rest_reply(str(err), 500)
+-                if any(
+-                    created.get("status") == web_interface_constants.GAIL_ORDER_STATUS_ACCEPTED_UNCONFIRMED
+-                    for created in result
+-                ):
+-                    return flask.jsonify(result), 202
++                return _gail_created_orders(result)
+             elif action == "cancel_order":
+                 # {"id": ...}, {"order_id": ...}, an id string or a list of those
+                 return _gail_order_cancel(request_data)
+diff --git a/packages/tentacles/Services/Interfaces/web_interface/constants.py b/packages/tentacles/Services/Interfaces/web_interface/constants.py
+index f3cd467e3d976a1161cd79ef03219d466aa794a2..8876acaf593774fd2e0a1398dd8368f767e0de39 100644
+--- a/packages/tentacles/Services/Interfaces/web_interface/constants.py
++++ b/packages/tentacles/Services/Interfaces/web_interface/constants.py
+@@ -32,6 +32,16 @@ GAIL_ORDER_CHECKED_BY_OCTOBOT = "octobot"
+ GAIL_ORDER_CHECKED_BY_EXCHANGE = "exchange"
+ # the exchange accepted the order (it has an exchange order id) but OctoBot could not confirm it
+ GAIL_ORDER_STATUS_ACCEPTED_UNCONFIRMED = "accepted_unconfirmed"
++# Fixed text: the reply never carries the name or the text of the error, that is in OctoBot's log. Gail sells again,
++# with a smaller amount, when a reply contains the text of a PortfolioNegativeValueError
++GAIL_ORDER_UNCONFIRMED_DETAIL = (
++    "The exchange accepted this order but OctoBot could not confirm it. "
++    "Look it up by its exchange order id, do not send it again"
++)
++# HTTP 500 to an order whose outcome is not known: the exchange may have it. Gail matches this text: keep it.
++GAIL_ORDER_OUTCOME_UNKNOWN = "OctoBot did not return the created Gail order"
++GAIL_ORDER_BATCH_OUTCOME_UNKNOWN = "unknown"
++GAIL_ORDER_BATCH_OUTCOME_REFUSED = "refused"
+ # a post-only limit order the exchange refused because it would have taken liquidity
+ GAIL_ORDER_REJECTION_POST_ONLY_WOULD_TAKE = "post_only_would_take"
+ # ccxt unified createOrder param of a post-only (maker only) limit order
+diff --git a/packages/tentacles/Services/Interfaces/web_interface/errors.py b/packages/tentacles/Services/Interfaces/web_interface/errors.py
+index 55c4c9c5557ce0615e88763f870381ae1d1674f6..c98186f8364ab6dd56ae3339be96449d651d18a1 100644
+--- a/packages/tentacles/Services/Interfaces/web_interface/errors.py
++++ b/packages/tentacles/Services/Interfaces/web_interface/errors.py
+@@ -48,3 +48,20 @@ class GailOrderRequestError(ValueError):
+     """
+     Raised when a Gail order cancel_order or get_order request is malformed (no usable order id)
+     """
++
++
++class GailOrderOutcomeUnknown(RuntimeError):
++    """
++    Raised when an order was handed to the exchange and its outcome is not known: the exchange may have created it,
++    so it must not be sent again
++    """
++
++
++class GailOrderBatchStopped(RuntimeError):
++    """
++    Raised when a batch of Gail orders ended before its last order although some of its orders were sent. reply is the
++    API reply body: it names the orders that were created, the one that ended the batch and those never sent.
++    """
++    def __init__(self, message: str, reply: dict):
++        super().__init__(message)
++        self.reply = reply
+diff --git a/packages/tentacles/Services/Interfaces/web_interface/models/__init__.py b/packages/tentacles/Services/Interfaces/web_interface/models/__init__.py
+index 9acf05fdcc3c6281e1b82cc073881bd4f72794e4..150e2a5d2f57e70287bee42620aa92d08ceede31 100644
+--- a/packages/tentacles/Services/Interfaces/web_interface/models/__init__.py
++++ b/packages/tentacles/Services/Interfaces/web_interface/models/__init__.py
+@@ -279,6 +279,7 @@ from tentacles.Services.Interfaces.web_interface.models.trading import (
+     # GAIL_ORDER_API_COMPATIBILITY_PATCH
+     create_order,
+     create_orders,
++    get_gail_accepted_order_reply,
+     cancel_gail_orders,
+     get_gail_order,
+     get_all_orders_data,
+@@ -497,6 +498,7 @@ __all__ = [
+     "get_pnl_history",
+     "create_order",
+     "create_orders",
++    "get_gail_accepted_order_reply",
+     "cancel_gail_orders",
+     "get_gail_order",
+     "get_all_orders_data",
+diff --git a/packages/tentacles/Services/Interfaces/web_interface/models/trading.py b/packages/tentacles/Services/Interfaces/web_interface/models/trading.py
+index 59bffe5702b67aa240fec7fe82a1659a05ce318c..a8f4120d1d1112d22b9c6c027c474195dc161756 100644
+--- a/packages/tentacles/Services/Interfaces/web_interface/models/trading.py
++++ b/packages/tentacles/Services/Interfaces/web_interface/models/trading.py
+@@ -22,6 +22,7 @@ import sortedcontainers
+ import octobot_services.interfaces.util as interfaces_util
+ import octobot_trading.api as trading_api
+ import octobot_trading.constants as trading_constants
++import octobot_trading.exchanges as trading_exchanges
+ import octobot_trading.personal_data as trading_personal_data
+ import octobot_trading.enums as trading_enums
+ import octobot_trading.errors as trading_errors
+@@ -501,15 +502,15 @@ class GailUnconfirmedOrderReply(typing.TypedDict):
+ 
+ 
+ def _unconfirmed_gail_order_reply(
+-    err: trading_errors.UnconfirmedOrderCreationError, exchange_manager, symbol, side, order_type, quantity
++    exchange_order_id, octobot_order, cause, exchange_manager, symbol, side, order_type, quantity
+ ) -> GailUnconfirmedOrderReply:
+     # Identify the order by its exchange id: OctoBot may not track it. No fill price is known.
+-    exchange_order_id = str(err.exchange_order_id)
++    exchange_order_id = str(exchange_order_id)
+     reply: GailUnconfirmedOrderReply = {
+         "id": exchange_order_id,
+         "order_id": exchange_order_id,
+         "exchange_order_id": exchange_order_id,
+-        "octobot_order_id": None if err.order is None else str(err.order.order_id),
++        "octobot_order_id": None if octobot_order is None else str(octobot_order.order_id),
+         "symbol": symbol,
+         "side": side,
+         "exchange": trading_api.get_exchange_name(exchange_manager),
+@@ -518,15 +519,34 @@ def _unconfirmed_gail_order_reply(
+         "price": None,
+         "status": web_interface_constants.GAIL_ORDER_STATUS_ACCEPTED_UNCONFIRMED,
+         "confirmed": False,
+-        "detail": str(err),
++        "detail": web_interface_constants.GAIL_ORDER_UNCONFIRMED_DETAIL,
+     }
+     logging.get_logger("TradingModel").warning(
+         f"Gail {symbol} {side} order {exchange_order_id} was accepted by {reply['exchange']} but OctoBot could "
+-        f"not confirm it, returning it as {reply['status']}: {err}"
++        f"not confirm it, returning it as {reply['status']}: {cause.__class__.__name__} {cause}"
+     )
+     return reply
+ 
+ 
++def _gail_order_texts(order: dict, *keys: str) -> dict:
++    # texts only: always serializable
++    return {key: None if order.get(key) is None else str(order[key]) for key in keys}
++
++
++def get_gail_accepted_order_reply(created_order: dict) -> dict:
++    """
++    The least a reply to an order the exchange accepted says: its ids and that it is not confirmed. For a created order
++    whose full reply can't be sent.
++    """
++    return {
++        **_gail_order_texts(created_order, "id", "order_id", "exchange_order_id", "exchange", "symbol", "side"),
++        "price": None,
++        "status": web_interface_constants.GAIL_ORDER_STATUS_ACCEPTED_UNCONFIRMED,
++        "confirmed": False,
++        "detail": web_interface_constants.GAIL_ORDER_UNCONFIRMED_DETAIL,
++    }
++
++
+ def _gail_order_post_only(order_description) -> bool:
+     post_only = order_description.get("post_only")
+     if post_only is None:
+@@ -536,6 +556,16 @@ def _gail_order_post_only(order_description) -> bool:
+     return post_only
+ 
+ 
++def _is_maker_only_refusal(err, exchange_name: str) -> bool:
++    """
++    True when the exchange's whole message is its documented refusal of a maker-only order. The original error is
++    "<client id> <message>". Its class, or a message that only contains the text, says nothing about the order.
++    """
++    refusal = trading_constants.MAKER_ONLY_WOULD_TAKE_EXCHANGE_MESSAGES.get(exchange_name)
++    client_id, _, message = str(err.__cause__ or "").partition(" ")
++    return refusal is not None and client_id.removeprefix("ob_") == exchange_name and message == refusal
++
++
+ class GailPostOnlyRejectionReply(typing.TypedDict):
+     """Body of the HTTP 422 a post-only Gail limit order the exchange refused as taking liquidity gets."""
+     error: str
+@@ -615,7 +645,36 @@ def _gail_order_type(order_description) -> str:
+     return next(iter(names.values()))
+ 
+ 
+-async def _async_create_order_on_exchange(order_description):
++class GailOrderAttempt:
++    """
++    One order request, never shared: may_have_been_sent is set immediately before the order is handed to the exchange.
++    From then on no error is a refusal, except the two the exchange documents as such.
++    """
++    def __init__(self):
++        self.may_have_been_sent = False
++
++
++def _created_gail_order_reply(created_order, exchange_manager, symbol, side) -> dict:
++    result = _dump_order(created_order, False, exchange_manager)
++    if not isinstance(result, dict):
++        raise RuntimeError("OctoBot could not serialize the created Gail order")
++    order_id = result.get("id") or result.get("order_id") or result.get("ID")
++    if order_id:
++        result.setdefault("id", order_id)
++        result.setdefault("order_id", order_id)
++    if created_order.exchange_order_id is not None:
++        # cancel_order and get_order also find the order by the exchange's id, which stays valid should OctoBot
++        # reload the order from the exchange under a new OctoBot id
++        result.setdefault("exchange_order_id", str(created_order.exchange_order_id))
++    result.setdefault("symbol", symbol)
++    result.setdefault("side", side)
++    result.setdefault("exchange", trading_api.get_exchange_name(exchange_manager))
++    result.setdefault("status", "submitted")
++    return result
++
++
++async def _async_create_order_on_exchange(order_description, attempt: typing.Optional[GailOrderAttempt] = None):
++    attempt = attempt or GailOrderAttempt()
+     if not isinstance(order_description, dict):
+         raise ValueError("Order description must be a JSON object")
+ 
+@@ -713,6 +772,7 @@ async def _async_create_order_on_exchange(order_description):
+             f"Order of {adapted_quantity} {symbol} (cost {adapted_quantity * adapted_price}) is below the "
+             f"minimal order size of {trading_api.get_exchange_name(exchange_manager)}",
+         )
++    attempt.may_have_been_sent = True
+     try:
+         # Pass the adapted Decimals unchanged: Order arithmetic is Decimal only
+         # and a float raises TypeError inside the trader.
+@@ -725,6 +785,8 @@ async def _async_create_order_on_exchange(order_description):
+             price=adapted_price,
+             force_if_disabled=True,
+             raise_all_creation_error=True,
++            # One request, one order: an exchange can answer with an error to an order it took and filled.
++            allow_creation_retry=False,
+             # Maker only: the exchange refuses (or cancels) it instead of letting it take liquidity.
+             exchange_creation_params=(
+                 {web_interface_constants.GAIL_ORDER_POST_ONLY_EXCHANGE_PARAM: True} if post_only else None
+@@ -733,7 +795,9 @@ async def _async_create_order_on_exchange(order_description):
+     except trading_errors.UnconfirmedOrderCreationError as err:
+         # The exchange accepted the order but OctoBot could not fetch or register it: return its identity,
+         # never a failure, so that Gail books it and never sends it again.
+-        return _unconfirmed_gail_order_reply(err, exchange_manager, symbol, side, order_type, adapted_quantity)
++        return _unconfirmed_gail_order_reply(
++            err.exchange_order_id, err.order, err, exchange_manager, symbol, side, order_type, adapted_quantity
++        )
+     except trading_errors.MissingMinimalExchangeTradeVolume as err:
+         # The exchange refused the order as too small, so it was not created. Report the market's limits
+         # as they are now: the exchange reloads them after such a refusal.
+@@ -744,7 +808,7 @@ async def _async_create_order_on_exchange(order_description):
+             str(err),
+         ) from err
+     except trading_errors.ExchangeOrderInstantTriggerError as err:
+-        if post_only:
++        if post_only and _is_maker_only_refusal(err, trading_api.get_exchange_name(exchange_manager)):
+             # The exchange refused this maker-only order as it would have taken liquidity: it was not created.
+             raise _gail_order_post_only_would_take(
+                 exchange_manager, symbol, side, adapted_quantity, adapted_price, str(err)
+@@ -752,37 +816,67 @@ async def _async_create_order_on_exchange(order_description):
+         logging.get_logger("TradingModel").exception(
+             err, True, f"Error when creating Gail {symbol} {side} order: {err}"
+         )
+-        raise RuntimeError("OctoBot did not return the created Gail order") from err
++        raise errors.GailOrderOutcomeUnknown(web_interface_constants.GAIL_ORDER_OUTCOME_UNKNOWN) from err
+     except Exception as err:
+         logging.get_logger("TradingModel").exception(
+             err, True, f"Error when creating Gail {symbol} {side} order: {err}"
+         )
+-        raise RuntimeError("OctoBot did not return the created Gail order") from err
++        raise errors.GailOrderOutcomeUnknown(web_interface_constants.GAIL_ORDER_OUTCOME_UNKNOWN) from err
+     if created_order is None:
+-        raise RuntimeError("OctoBot did not return the created Gail order")
++        raise errors.GailOrderOutcomeUnknown(web_interface_constants.GAIL_ORDER_OUTCOME_UNKNOWN)
+ 
+-    result = _dump_order(created_order, False, exchange_manager)
+-    if not isinstance(result, dict):
+-        raise RuntimeError("OctoBot could not serialize the created Gail order")
+-    order_id = result.get("id") or result.get("order_id") or result.get("ID")
+-    if order_id:
+-        result.setdefault("id", order_id)
+-        result.setdefault("order_id", order_id)
+-    if created_order.exchange_order_id is not None:
+-        # cancel_order and get_order also find the order by the exchange's id, which stays valid should OctoBot
+-        # reload the order from the exchange under a new OctoBot id
+-        result.setdefault("exchange_order_id", str(created_order.exchange_order_id))
+-    result.setdefault("symbol", symbol)
+-    result.setdefault("side", side)
+-    result.setdefault("exchange", trading_api.get_exchange_name(exchange_manager))
+-    result.setdefault("status", "submitted")
+-    return result
++    try:
++        return _created_gail_order_reply(created_order, exchange_manager, symbol, side)
++    except Exception as err:
++        if created_order.exchange_order_id:
++            # the order exists and its id is known: that is what counts, not the rest of the reply
++            return _unconfirmed_gail_order_reply(
++                created_order.exchange_order_id, created_order, err, exchange_manager, symbol, side, order_type,
++                adapted_quantity
++            )
++        raise
+ 
+ 
+ def create_order(order_description):
+-    return interfaces_util.run_in_bot_main_loop(
+-        _async_create_order_on_exchange(order_description)
+-    )
++    attempt = GailOrderAttempt()
++    try:
++        return interfaces_util.run_in_bot_main_loop(_async_create_order_on_exchange(order_description, attempt))
++    except (errors.GailOrderBelowExchangeMinimum, errors.GailOrderPostOnlyWouldTake, errors.GailOrderOutcomeUnknown):
++        raise
++    except Exception as err:
++        if not attempt.may_have_been_sent and not isinstance(err, TimeoutError):
++            # nothing was sent
++            raise
++        # Whatever this error is, the exchange may have the order: it must never become a refusal (a ValueError would
++        # be answered with 400). After a timeout the bot loop may still be about to send it, flag or not.
++        logging.get_logger("TradingModel").exception(
++            err, True, f"Unexpected error after a Gail order was sent: {err.__class__.__name__} {err}"
++        )
++        raise errors.GailOrderOutcomeUnknown(web_interface_constants.GAIL_ORDER_OUTCOME_UNKNOWN) from err
++
++
++def _stopped_gail_batch(order_descriptions, created_orders, err) -> errors.GailOrderBatchStopped:
++    count = len(created_orders)
++    stopped_by = order_descriptions[count] if isinstance(order_descriptions[count], dict) else {}
++    message = f"Created {count} of {len(order_descriptions)} orders, then: {err}"
++    logging.get_logger("TradingModel").warning(f"Gail order batch stopped. {message}")
++    return errors.GailOrderBatchStopped(message, {
++        "error": message,
++        "created_orders": [
++            _gail_order_texts(
++                created, "id", "order_id", "exchange_order_id", "exchange", "symbol", "side", "status"
++            ) for created in created_orders
++        ],
++        "stopped_by": {
++            "outcome": (
++                web_interface_constants.GAIL_ORDER_BATCH_OUTCOME_UNKNOWN
++                if isinstance(err, errors.GailOrderOutcomeUnknown)
++                else web_interface_constants.GAIL_ORDER_BATCH_OUTCOME_REFUSED
++            ),
++            **_gail_order_texts(stopped_by, "exchange", "symbol", "side"),
++        },
++        "not_sent": len(order_descriptions) - count - 1,
++    })
+ 
+ 
+ def create_orders(order_descriptions):
+@@ -798,12 +892,13 @@ def create_orders(order_descriptions):
+     for order_description in order_descriptions:
+         try:
+             created_orders.append(create_order(order_description))
+-        except ValueError as err:
+-            if created_orders:
+-                # Earlier orders of this batch exist: never report the batch as refused.
+-                raise RuntimeError(
+-                    f"Created {len(created_orders)} of {len(order_descriptions)} orders, then: {err}"
+-                ) from err
++        except Exception as err:
++            # No further order of this batch is sent.
++            outcome_unknown = isinstance(err, errors.GailOrderOutcomeUnknown)
++            if created_orders or (outcome_unknown and len(order_descriptions) > 1):
++                # Earlier orders of this batch exist, or this one may: never report the batch as refused, say
++                # which orders were sent.
++                raise _stopped_gail_batch(order_descriptions, created_orders, err) from err
+             raise
+     return created_orders
+ 
+diff --git a/packages/tentacles/Trading/Exchange/kucoin/kucoin_exchange.py b/packages/tentacles/Trading/Exchange/kucoin/kucoin_exchange.py
+index c979c8c6e000260bd2aa242520a3298b21de27eb..2c4c1086e6a809be802d09bce80418dab7c5b39d 100644
+--- a/packages/tentacles/Trading/Exchange/kucoin/kucoin_exchange.py
++++ b/packages/tentacles/Trading/Exchange/kucoin/kucoin_exchange.py
+@@ -184,14 +184,14 @@ class Kucoin(exchanges.RestExchange):
+     async def create_order(self, order_type: trading_enums.TraderOrderType, symbol: str, quantity: decimal.Decimal,
+                            price: decimal.Decimal = None, stop_price: decimal.Decimal = None,
+                            side: trading_enums.TradeOrderSide = None, current_price: decimal.Decimal = None,
+-                           reduce_only: bool = False, params: dict = None) -> typing.Optional[dict]:
++                           reduce_only: bool = False, params: dict = None, **kwargs) -> typing.Optional[dict]:
+         if self.exchange_manager.is_future:
+             params = params or {}
+             self._set_margin_mode_param_if_necessary(symbol, params)
+         return await super().create_order(order_type, symbol, quantity,
+                                           price=price, stop_price=stop_price,
+                                           side=side, current_price=current_price,
+-                                          reduce_only=reduce_only, params=params)
++                                          reduce_only=reduce_only, params=params, **kwargs)
+ 
+     async def edit_order(self, exchange_order_id: str, order_type: trading_enums.TraderOrderType, symbol: str,
+                          quantity: decimal.Decimal, price: decimal.Decimal,
+diff --git a/packages/tentacles/Trading/Exchange/okx/okx_exchange.py b/packages/tentacles/Trading/Exchange/okx/okx_exchange.py
+index cf6287746e88aed450245f14b0e590ea80e346fc..192c3c24d2506c170bb94df296d352e6c70105da 100644
+--- a/packages/tentacles/Trading/Exchange/okx/okx_exchange.py
++++ b/packages/tentacles/Trading/Exchange/okx/okx_exchange.py
+@@ -246,7 +246,7 @@ class Okx(exchanges.RestExchange):
+     async def create_order(self, order_type: trading_enums.TraderOrderType, symbol: str, quantity: decimal.Decimal,
+                            price: decimal.Decimal = None, stop_price: decimal.Decimal = None,
+                            side: trading_enums.TradeOrderSide = None, current_price: decimal.Decimal = None,
+-                           reduce_only: bool = False, params: dict = None) -> typing.Optional[dict]:
++                           reduce_only: bool = False, params: dict = None, **kwargs) -> typing.Optional[dict]:
+         if self._is_oco_order(params):
+             raise trading_errors.NotSupported(
+                 f"OCO bundled orders (orders including both a stop loss and take profit price) "
+@@ -255,7 +255,7 @@ class Okx(exchanges.RestExchange):
+         return await super().create_order(order_type, symbol, quantity,
+                                           price=price, stop_price=stop_price,
+                                           side=side, current_price=current_price,
+-                                          reduce_only=reduce_only, params=params)
++                                          reduce_only=reduce_only, params=params, **kwargs)
+ 
+     def _get_ccxt_margin_type(self, symbol, contract=None):
+         if not self.exchange_manager.exchange.has_pair_contract(symbol):
+diff --git a/packages/trading/octobot_trading/api/orders.py b/packages/trading/octobot_trading/api/orders.py
+index 6ecbe8c4c68d3b548af17b50493ccb6a019499c9..767aac10b22ba6adb4b5de1a8134df832db8943d 100644
+--- a/packages/trading/octobot_trading/api/orders.py
++++ b/packages/trading/octobot_trading/api/orders.py
+@@ -42,11 +42,13 @@ async def create_order(exchange_manager,
+                        creation_timeout=constants.INDIVIDUAL_ORDER_SYNC_TIMEOUT,
+                        force_if_disabled=True,
+                        raise_all_creation_error=False,
+-                       exchange_creation_params: typing.Optional[dict] = None
++                       exchange_creation_params: typing.Optional[dict] = None,
++                       allow_creation_retry: bool = True
+     ) -> personal_data.Order:
+     # Trader has no create_order_instance: orders are built by the order factory,
+     # whose prices and quantities are Decimals (floats break Order arithmetic).
+     # exchange_creation_params are sent to the exchange with the order (ex: {"postOnly": True}).
++    # allow_creation_retry False sends this order to the exchange once, whatever the exchange answers.
+     order = personal_data.create_order_instance(
+         trader=exchange_manager.trader,
+         order_type=order_type,
+@@ -61,7 +63,8 @@ async def create_order(exchange_manager,
+         wait_for_creation=wait_for_creation,
+         creation_timeout=creation_timeout,
+         raise_all_creation_error=raise_all_creation_error,
+-        force_if_disabled=force_if_disabled
++        force_if_disabled=force_if_disabled,
++        **({} if allow_creation_retry else {"allow_creation_retry": False})
+     )
+ 
+ 
+diff --git a/packages/trading/octobot_trading/constants.py b/packages/trading/octobot_trading/constants.py
+index ca51b5b700d31f16681ff752516f8cef44de1f5b..b29a5f146d86db5556b2aada1718af4670cf4b5b 100644
+--- a/packages/trading/octobot_trading/constants.py
++++ b/packages/trading/octobot_trading/constants.py
+@@ -230,16 +230,42 @@ RETRIABLE_EXCHANGE_ERRORS_DESC: set[str] = set(os.getenv(
+         ':read ECONNRESET:read ETIMEDOUT'
+     )
+ ).split(":"))
+-# Text of exchange errors refusing an order because it is below the market's minimal amount or cost: the exchange
+-# did not create it. Matched by exchanges.is_error_on_this_type (lowercase, every identifier of one tuple).
++# The two lists below are the only exchange answers to an order that are reported as "this order was not created".
++# They are closed lists of answers the exchange documents as a refusal. Never add an answer because of its ccxt error
++# class: ccxt turns bitget's 40010 "Request timed out" into an AuthenticationError. Each entry is the documented code
++# together with its text. Everything else, unknown codes included, leaves the outcome open. The exchanges say so
++# themselves: binance for every HTTP 5XX, -1006 and -1007 ("execution status unknown"), bitget for 40010, 40725 and
++# 45001 (look the order up).
++# https://github.com/binance/binance-spot-api-docs/blob/master/rest-api.md#http-return-codes
++# https://github.com/binance/binance-spot-api-docs/blob/master/errors.md
++# https://www.bitget.com/docs/classic/error-code/restapi
++# https://www.bitget.com/docs/uta/websocket/private/Place-Order-Channel
++# Missing funds, missing permission and unknown symbols are documented refusals too but are left out on purpose: Gail
++# sends an order again in another form after a 4xx it does not know. They may be added once Gail tries another form
++# only when an answer says that the route or the form is not known.
++#
++# The order is below the market's minimal amount or cost. Matched by exchanges.is_error_on_this_type (lowercase, every
++# identifier of one tuple)
+ MINIMAL_ORDER_SIZE_EXCHANGE_ERRORS: list[tuple[str, ...]] = [
+-    # binance {"code":-1013,"msg":"Filter failure: NOTIONAL"}, also MIN_NOTIONAL
+-    ("filter failure", "notional"),
++    # binance {"code":-1013,"msg":"Filter failure: NOTIONAL"}, also MIN_NOTIONAL.
++    # -1013: "The request is rejected by the API. (i.e. The request didn't reach the Matching Engine.)"
++    ("-1013", "filter failure", "notional"),
+     # binance {"code":-1013,"msg":"Filter failure: LOT_SIZE"}, also MARKET_LOT_SIZE
+-    ("filter failure", "lot_size"),
++    ("-1013", "filter failure", "lot_size"),
+     # bitget {"code":"45110","msg":"less than the minimum amount 5 USDT"}
+-    ("less than the minimum amount", ),
++    ("45110", "less than the minimum amount"),
+ ]
++# A maker-only order would have been filled at once: the whole message of the refusal, by exchange.
++# Not a list of parts: the message must be equal to this text.
++MAKER_ONLY_WOULD_TAKE_EXCHANGE_MESSAGES: dict[str, str] = {
++    # {"code":-2010,"msg":"Order would immediately match and take."}, -2010 is NEW_ORDER_REJECTED. ccxt knows this
++    # text and raises an error with the text only: the code is lost. Read from ccxt 0.0.17. Should another version
++    # give another text, the outcome counts as unknown, never as a refusal.
++    # This entry applies to maker-only orders alone; before a caller relies on it for real maker-only orders, have ccxt
++    # pass on the code and the status.
++    "binance": "Order would immediately match and take.",
++    # bitget has no such answer: it accepts the order and cancels it
++}
+ USE_CCXT_SHARED_MARKETS_CACHE = os_util.parse_boolean_environment_var("USE_CCXT_SHARED_MARKETS_CACHE", "True")
+ 
+ EXCHANGE_CACHE_FOLDER = "exchange-cache"
+diff --git a/packages/trading/octobot_trading/exchanges/abstract_exchange.py b/packages/trading/octobot_trading/exchanges/abstract_exchange.py
+index 55d178dbc8c91bd87727134f1300e4d9c933a114..0c579c947d1ee711b4da754a3e8e44a4136e7fe0 100644
+--- a/packages/trading/octobot_trading/exchanges/abstract_exchange.py
++++ b/packages/trading/octobot_trading/exchanges/abstract_exchange.py
+@@ -371,7 +371,7 @@ class AbstractExchange(octobot_trading.accounts.AbstractAccount):
+     async def create_order(self, order_type: enums.TraderOrderType, symbol: str, quantity: decimal.Decimal,
+                            price: decimal.Decimal = None, stop_price: decimal.Decimal = None,
+                            side: enums.TradeOrderSide = None, current_price: decimal.Decimal = None,
+-                           reduce_only: bool = False, params: dict = None) \
++                           reduce_only: bool = False, params: dict = None, allow_creation_retry: bool = True) \
+             -> typing.Optional[dict]:
+         """
+         Create a order on the exchange
+@@ -383,6 +383,7 @@ class AbstractExchange(octobot_trading.accounts.AbstractAccount):
+         :param side: the order side
+         :param current_price: the symbol current price
+         :param params: the order request params
++        :param allow_creation_retry: when False, the order is sent to the exchange once: never again after an error
+         :return: the created order dict
+         """
+         raise NotImplementedError("create_order is not implemented")
+diff --git a/packages/trading/octobot_trading/exchanges/traders/trader.py b/packages/trading/octobot_trading/exchanges/traders/trader.py
+index ce89d2b75bb9cc0174accbbba3b3a955de63c0ea..fbd682b81717cdbac081b0549caa06f61aecd2a5 100644
+--- a/packages/trading/octobot_trading/exchanges/traders/trader.py
++++ b/packages/trading/octobot_trading/exchanges/traders/trader.py
+@@ -204,7 +204,7 @@ class Trader(util.Initializable):
+     @enabled_or_forced_only
+     async def create_order(
+         self, order, loaded: bool = False, params: dict = None, wait_for_creation=True, raise_all_creation_error=False,
+-        creation_timeout=octobot_trading.constants.INDIVIDUAL_ORDER_SYNC_TIMEOUT
++        creation_timeout=octobot_trading.constants.INDIVIDUAL_ORDER_SYNC_TIMEOUT, allow_creation_retry: bool = True
+     ) -> typing.Optional["order_import.Order"]:
+         """
+         Create a new order from an OrderFactory created order, update portfolio, registers order in order manager and
+@@ -218,6 +218,7 @@ class Trader(util.Initializable):
+         :param raise_all_creation_error: when True, will raise each ceation error when possible
+         (instead of retuning None)
+         :param creation_timeout: time before raising a timeout error when waiting for an order creation
++        :param allow_creation_retry: when False, this order is sent to the exchange once: never again after an error
+         :return: The crated order instance
+         """
+         if loaded:
+@@ -231,7 +232,10 @@ class Trader(util.Initializable):
+         try:
+             params = params or {}
+             self.logger.info(f"Creating order: {logging.get_private_minimized_message_if_necessary(created_order)}")
+-            created_order = await self._create_new_order(order, params, wait_for_creation, creation_timeout)
++            created_order = await self._create_new_order(
++                order, params, wait_for_creation, creation_timeout,
++                **({} if allow_creation_retry else {"allow_creation_retry": False})
++            )
+             if created_order is None:
+                 self.logger.warning(f"Order not created on {self.exchange_manager.exchange_name} "
+                                     f"(failed attempt to create: {logging.get_private_minimized_message_if_necessary(order)}). This is likely due to "
+@@ -399,7 +403,8 @@ class Trader(util.Initializable):
+ 
+     @authentication_required
+     async def _create_new_order(
+-        self, new_order, params: dict, wait_for_creation: bool, creation_timeout: float
++        self, new_order, params: dict, wait_for_creation: bool, creation_timeout: float,
++        allow_creation_retry: bool = True
+     ):
+         """
+         Creates an exchange managed order, it might be a simulated or a real order.
+@@ -423,7 +428,9 @@ class Trader(util.Initializable):
+                 side=new_order.side,
+                 current_price=new_order.created_last_price,
+                 reduce_only=new_order.reduce_only,
+-                params=order_params
++                params=order_params,
++                # not given unless asked for: exchanges without this argument keep working for every other caller
++                **({} if allow_creation_retry else {"allow_creation_retry": False})
+             )
+             if created_order is None:
+                 return None
+diff --git a/packages/trading/octobot_trading/exchanges/types/rest_exchange.py b/packages/trading/octobot_trading/exchanges/types/rest_exchange.py
+index 5aa65521b6d97a80ea7292f22d593b57376522a9..ec7f5ec652cf253e39a3c3d53b82524f68036ee0 100644
+--- a/packages/trading/octobot_trading/exchanges/types/rest_exchange.py
++++ b/packages/trading/octobot_trading/exchanges/types/rest_exchange.py
+@@ -234,7 +234,9 @@ class RestExchange(abstract_exchange.AbstractExchange):
+     async def create_order(self, order_type: enums.TraderOrderType, symbol: str, quantity: decimal.Decimal,
+                            price: decimal.Decimal = None, stop_price: decimal.Decimal = None,
+                            side: enums.TradeOrderSide = None, current_price: decimal.Decimal = None,
+-                           reduce_only: bool = False, params: dict = None) -> typing.Optional[dict]:
++                           reduce_only: bool = False, params: dict = None,
++                           allow_creation_retry: bool = True) -> typing.Optional[dict]:
++        # allow_creation_retry False: this order is sent to the exchange once, whatever the exchange answers
+         if self.exchange_manager.is_future:
+             # on futures exchange expects, quantity in contracts: convert quantity into contracts
+             quantity = quantity / self.get_contract_size(symbol)
+@@ -243,7 +245,8 @@ class RestExchange(abstract_exchange.AbstractExchange):
+                 created_order = await self._create_order_with_retry(
+                     order_type=order_type, symbol=symbol, quantity=quantity, price=price,
+                     stop_price=stop_price, side=side, current_price=current_price,
+-                    reduce_only=reduce_only, params=params)
++                    reduce_only=reduce_only, params=params,
++                    **({} if allow_creation_retry else {"allow_creation_retry": False}))
+                 self.logger.debug(f"Created order: {logging.get_private_minimized_message_if_necessary(created_order)}")
+                 try:
+                     return await self._verify_order(created_order, order_type, symbol, price, quantity, side)
+@@ -423,7 +426,7 @@ class RestExchange(abstract_exchange.AbstractExchange):
+                                        price: decimal.Decimal, stop_price: decimal.Decimal,
+                                        side: enums.TradeOrderSide,
+                                        current_price: decimal.Decimal,
+-                                       reduce_only: bool, params) -> dict:
++                                       reduce_only: bool, params, allow_creation_retry: bool = True) -> dict:
+         try:
+             return await self._create_specific_order(order_type, symbol, quantity, price=price,
+                                                      stop_price=stop_price, side=side,
+@@ -449,8 +452,8 @@ class RestExchange(abstract_exchange.AbstractExchange):
+         except ccxt.InsufficientFunds as err:
+             self._on_missing_funds_err(err, order_type, symbol, quantity, price, stop_price)
+         except ccxt.ExchangeNotAvailable as err:
+-            if not self._enable_create_order_retrier:
+-                # should not retry, raise
++            if not self._enable_create_order_retrier or not allow_creation_retry:
++                # should not retry, raise. The exchange may have taken the order: its answer does not say
+                 raise
+             is_retriable_error = False
+             for error_message in constants.RETRIABLE_EXCHANGE_ERRORS_DESC:
+@@ -477,6 +480,19 @@ class RestExchange(abstract_exchange.AbstractExchange):
+                 f"order_type: {order_type}, symbol: {symbol}. "
+                 f"This might be due to an update on {self.name} market rules. Fetching updated rules."
+             )
++            if not allow_creation_retry:
++                # the updated rules are for the next orders, this one is not sent again: its answer stays the
++                # exchange's, also when the rules can't be fetched
++                try:
++                    await self.connector.load_symbol_markets(
++                        reload=True, market_filter=self.exchange_manager.market_filter
++                    )
++                except Exception as reload_err:
++                    self.logger.warning(
++                        f"Failed to fetch updated {self.name} market rules: {reload_err.__class__.__name__} "
++                        f"{html_util.get_html_summary_if_relevant(reload_err)}"
++                    )
++                raise
+             await self.connector.load_symbol_markets(
+                 reload=True, market_filter=self.exchange_manager.market_filter
+             )
