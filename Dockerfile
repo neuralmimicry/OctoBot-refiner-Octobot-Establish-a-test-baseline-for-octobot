@@ -25,11 +25,18 @@ ENV CRYPTOGRAPHY_DONT_BUILD_RUST=1
 
 COPY dist/octobot-*.whl /tmp/
 COPY extra_requirements.txt /tmp/
+COPY neuralmimicry/python/ /tmp/python-lock/
+# langchain-openai's closure is installed first, by hash. OctoBot's own pins
+# agree with it, and verify_lock.py fails the build if a later install moved one.
 RUN python -m venv /opt/venv \
     && . /opt/venv/bin/activate \
     && pip install --no-cache-dir --upgrade pip setuptools wheel \
+    && pip install --no-cache-dir --require-hashes --no-deps --only-binary :all: \
+        -r /tmp/python-lock/langchain.lock \
     && pip install --no-cache-dir /tmp/octobot-*.whl \
-    && pip install --no-cache-dir -r /tmp/extra_requirements.txt
+    && pip install --no-cache-dir -r /tmp/extra_requirements.txt \
+    && python /tmp/python-lock/verify_lock.py /tmp/python-lock/langchain.lock langchain_openai \
+    && pip check
 
 FROM python:3.13-slim-trixie
 

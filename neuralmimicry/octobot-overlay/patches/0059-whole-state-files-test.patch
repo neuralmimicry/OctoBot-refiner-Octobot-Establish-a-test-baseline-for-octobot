@@ -1,0 +1,169 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NeuralMimicry overlay <overlay@neuralmimicry.ai>
+Date: Wed, 30 Dec 2026 20:00:00 +0000
+Subject: [PATCH] test interrupted writes of state files
+
+Tag: tests
+Ansible task: none
+
+A process killed half way through a write leaves the previous content whole,
+for config files and for history databases. A write that fails keeps the
+previous content, mode, owner and symbolic links are kept, a file mounted on
+its own is still written, and an unreadable history file is kept aside.
+
+---
+ packages/commons/tests/test_interrupted_writes.py | 146 ++++++++++++++++++++++
+ 1 file changed, 146 insertions(+)
+
+diff --git a/packages/commons/tests/test_interrupted_writes.py b/packages/commons/tests/test_interrupted_writes.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..5aff57f99e9352073bab54e1383e0c0330fbf12b
+--- /dev/null
++++ b/packages/commons/tests/test_interrupted_writes.py
+@@ -0,0 +1,146 @@
++#  Drakkar-Software OctoBot-Commons
++#  Copyright (c) Drakkar-Software, All rights reserved.
++#
++#  This library is free software; you can redistribute it and/or
++#  modify it under the terms of the GNU Lesser General Public
++#  License as published by the Free Software Foundation; either
++#  version 3.0 of the License, or (at your option) any later version.
++#
++#  This library is distributed in the hope that it will be useful,
++#  but WITHOUT ANY WARRANTY; without even the implied warranty of
++#  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++#  Lesser General Public License for more details.
++#
++#  You should have received a copy of the GNU Lesser General Public
++#  License along with this library.
++"""
++A process killed while saving its state must leave files that still load
++"""
++import errno
++import json
++import os
++import signal
++import subprocess
++import sys
++import textwrap
++
++import mock
++import pytest
++
++import octobot_commons.databases.document_database_adaptors.tinydb_adaptor as tinydb_adaptor
++import octobot_commons.json_util as json_util
++
++pytestmark = pytest.mark.skipif(not hasattr(signal, "SIGKILL"), reason="requires SIGKILL")
++
++WRITERS = {
++    "safe_dump": """
++        import octobot_commons.json_util as json_util
++        def write(path, value):
++            json_util.safe_dump({"rows": [value] * 1000}, path)
++    """,
++    "tinydb": """
++        import asyncio
++        import octobot_commons.databases.document_database_adaptors.tinydb_adaptor as tinydb_adaptor
++        async def _write(path, value):
++            adaptor = tinydb_adaptor.TinyDBAdaptor(path)
++            adaptor.initialize()
++            await adaptor.upsert("table", {"rows": [value] * 1000}, None, uuid=1)
++            await adaptor.close()
++        def write(path, value):
++            asyncio.run(_write(path, value))
++    """,
++}
++# saves once, then gets killed when half of the second save is on disk
++KILLED_WRITE = """
++        import builtins, os, signal, sys
++        write(sys.argv[1], 1)
++        real_open = builtins.open
++        def killing_open(file, mode="r", *args, **kwargs):
++            opened = real_open(file, mode, *args, **kwargs)
++            if set(mode) & set("wax+"):
++                real_write = opened.write
++                def half_write(content):
++                    real_write(content[:len(content) // 2])
++                    opened.flush()
++                    os.kill(os.getpid(), signal.SIGKILL)
++                opened.write = half_write
++            return opened
++        builtins.open = killing_open
++        write(sys.argv[1], 22)
++    """
++
++
++@pytest.mark.parametrize("kind", sorted(WRITERS))
++def test_file_is_whole_after_kill(kind, tmp_path):
++    path = tmp_path / "state.json"
++    script = textwrap.dedent(WRITERS[kind]) + textwrap.dedent(KILLED_WRITE)
++    process = subprocess.run([sys.executable, "-c", script, str(path)], capture_output=True, check=False)
++    assert process.returncode == -signal.SIGKILL, process.stderr
++    content = json_util.read_file(str(path))
++    rows = content["rows"] if kind == "safe_dump" else content["table"]["1"]["rows"]
++    assert rows == [1] * 1000
++
++
++def test_failed_write_keeps_previous_content(tmp_path):
++    path = tmp_path / "state.json"
++    json_util.safe_dump({"value": 1}, str(path))
++    with mock.patch.object(json_util.os, "fsync", side_effect=OSError(errno.ENOSPC, "no space left")):
++        with pytest.raises(OSError):
++            json_util.safe_dump({"value": 2}, str(path))
++    assert json_util.read_file(str(path)) == {"value": 1}
++    assert os.listdir(tmp_path) == ["state.json"]
++
++
++def test_write_keeps_mode_and_symlink(tmp_path):
++    target = tmp_path / "target.json"
++    link = tmp_path / "link.json"
++    json_util.safe_dump({"value": 1}, str(target))
++    target.chmod(0o600)
++    link.symlink_to(target)
++    json_util.safe_dump({"value": 2}, str(link))
++    assert link.is_symlink()
++    assert json_util.read_file(str(target)) == {"value": 2}
++    assert target.stat().st_mode & 0o777 == 0o600
++
++
++def test_write_keeps_owner(tmp_path):
++    path = tmp_path / "state.json"
++    json_util.safe_dump({"value": 1}, str(path))
++    owned = os.stat(path)
++    foreign = mock.Mock(st_uid=owned.st_uid + 1, st_gid=owned.st_gid + 1)
++    with mock.patch.object(json_util.shutil, "copymode"), \
++         mock.patch.object(json_util.os, "stat", side_effect=[foreign, owned]), \
++         mock.patch.object(json_util.os, "chown", side_effect=PermissionError) as chown:
++        json_util._copy_mode_and_owner("source", "destination")
++    chown.assert_called_once_with("destination", foreign.st_uid, foreign.st_gid)
++
++
++@pytest.mark.asyncio
++async def test_unreadable_database_is_kept(tmp_path):
++    path = tmp_path / "trades.json"
++    cut_content = '{"all_trades": {"1": {"id": "a"}, "2": {"i'
++    path.write_text(cut_content)
++    database = tinydb_adaptor.TinyDBAdaptor(str(path))
++    database.initialize()
++    with pytest.raises(json.JSONDecodeError):
++        await database.select("all_trades", None)
++    logger = mock.Mock()
++    with mock.patch.object(tinydb_adaptor.commons_logging, "get_logger", return_value=logger):
++        await database.hard_reset()
++    logger.error.assert_called_once()
++    await database.insert("all_trades", {"id": "b"})
++    await database.close()
++    assert [row["id"] for row in json_util.read_file(str(path))["all_trades"].values()] == ["b"]
++    kept = [name for name in os.listdir(tmp_path) if name.endswith(".unreadable")]
++    assert len(kept) == 1
++    assert (tmp_path / kept[0]).read_text() == cut_content
++
++
++def test_write_to_mounted_file(tmp_path):
++    # a single file mounted in a container can't be replaced
++    path = tmp_path / "config.json"
++    json_util.safe_dump({"value": 1}, str(path))
++    with mock.patch.object(json_util.os, "replace", side_effect=OSError(errno.EBUSY, "busy")):
++        json_util.safe_dump({"value": 2}, str(path))
++    assert json_util.read_file(str(path)) == {"value": 2}
++    assert os.listdir(tmp_path) == ["config.json"]

@@ -10,6 +10,9 @@ permissions: read-all
 
 jobs:
   validate:
+    # Upstream's agent environment, not used by this fork: skipped here rather
+    # than run on a GitHub-hosted runner.
+    if: github.repository == 'Drakkar-Software/OctoBot'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

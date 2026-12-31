@@ -160,7 +160,9 @@ class TestApplyDbBotConfig:
 
 
 class TestStartOctobot:
-    def test_update_config_runs_after_profile_activation(self):
+    def test_update_config_runs_after_profile_activation(self, monkeypatch):
+        # start_octobot selects the node distribution for the whole process: restore it after this test
+        monkeypatch.setattr(octobot_cli.constants, "FORCED_DISTRIBUTION", None)
         logger = mock.Mock()
         config = mock.Mock()
         config.is_loaded.return_value = True

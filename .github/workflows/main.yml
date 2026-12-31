@@ -296,9 +296,25 @@ jobs:
   extended_linter:
     name: extended_linter
     needs: [ build ]
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 15
     steps:
+      # The self-hosted runner has a global post-checkout LFS hook.
+      - name: Set up checksum-pinned Git LFS
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/git-lfs-linux-amd64-v3.8.0.tar.gz"
+          curl --fail --location --retry 3 \
+            https://github.com/git-lfs/git-lfs/releases/download/v3.8.0/git-lfs-linux-amd64-v3.8.0.tar.gz \
+            --output "$archive"
+          echo "e455e00f15d9b95661b8d53498ffb0c3367962cf1ec73c31ab7369516cd6ab8d  $archive" | sha256sum --check
+          mkdir -p "$RUNNER_TEMP/git-lfs"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/git-lfs"
+          git_lfs_bin="$(find "$RUNNER_TEMP/git-lfs" -type f -name git-lfs -perm -111 -print -quit)"
+          test -n "$git_lfs_bin"
+          dirname "$git_lfs_bin" >> "$GITHUB_PATH"
+          "$git_lfs_bin" version
+
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
@@ -307,6 +323,16 @@ jobs:
         uses: actions/setup-python@v6
         with:
           python-version: "3.13.x"
+
+      - name: Create isolated Python environment
+        run: |
+          octobot_venv="$(mktemp -d "$RUNNER_TEMP/octobot-linter-venv.XXXXXX")"
+          python -m venv "$octobot_venv"
+          echo "$octobot_venv/bin" >> "$GITHUB_PATH"
+          echo "VIRTUAL_ENV=$octobot_venv" >> "$GITHUB_ENV"
+          echo "PIP_REQUIRE_VIRTUALENV=true" >> "$GITHUB_ENV"
+          echo "OCTOBOT_TENTACLES_INSTALL_TEMP_DIR=$octobot_venv/tentacles-install" >> "$GITHUB_ENV"
+          echo "OCTOBOT_TENTACLES_REQUIREMENTS_INSTALL_TEMP_DIR=$octobot_venv/tentacles-requirements" >> "$GITHUB_ENV"
 
       - name: Download build wheel artifact
         uses: actions/download-artifact@v8
@@ -584,6 +610,8 @@ jobs:
             --volume "${runtime_user}:/octobot/user:Z" \
             --env DISABLE_SENTRY=True \
             --env FORCE_OCTOBOT_STANDALONE=true \
+            --env ENABLE_NODE_API=false \
+            --env OCTOBOT_MOBILE_UI_BASE_URL= \
             --env WEB_ADDRESS=0.0.0.0 \
             --name "${CONTAINER_NAME}" "${IMAGE}:${SHA}-${ARCH}"
           sleep "${WAIT_CONTAINER_TIME}"
@@ -604,6 +632,21 @@ jobs:
             curl --fail --silent --show-error --max-time 10 http://127.0.0.1:5001/api/version \
             | jq --exit-status --arg expected "OctoBot ${VERSION}" '. == $expected'
           test "$(cat "${runtime_tentacles}/.swarmhpc-baked-count")" -gt 0
+          "${CONTAINER_RUNTIME}" exec -i "${CONTAINER_NAME}" python - \
+            < neuralmimicry/image-tests/check_surface.py
+          "${CONTAINER_RUNTIME}" exec -i "${CONTAINER_NAME}" sh -c \
+            'cat > /tmp/check.py && PYTHONPATH=/octobot python /tmp/check.py' \
+            < neuralmimicry/image-tests/check_llm_address.py
+          # The stop signal must reach OctoBot: a killed container exits with 137.
+          "${CONTAINER_RUNTIME}" stop --time 60 "${CONTAINER_NAME}"
+          stop_code="$("${CONTAINER_RUNTIME}" inspect --format '{{.State.ExitCode}}' "${CONTAINER_NAME}")"
+          test "$stop_code" = 0
+          python3 -I -c '
+          import json, pathlib, sys
+          files = [f for f in pathlib.Path(sys.argv[1]).rglob("*.json") if f.stat().st_size]
+          for f in files: json.loads(f.read_text())
+          print(len(files), "saved JSON files are whole after the stop")
+          ' "$runtime_user"
           image_arch="$("${CONTAINER_RUNTIME}" image inspect --format '{{.Architecture}}' "${IMAGE}:${SHA}-${ARCH}")"
           test "${image_arch}" = "${ARCH}"
 
@@ -1191,14 +1234,15 @@ jobs:
           mkdir bin
           mv OctoBot_linux_x64/OctoBot_x64 bin/OctoBot_linux_x64
           mv OctoBot_windows_x64.exe/OctoBot_windows.exe bin/OctoBot_windows_x64.exe
-          mv OctoBot_linux_arm64/OctoBot_arm64 bin/OctoBot_linux_arm64
+          # temporary disable until fixed (see binary job matrix)
+          # mv OctoBot_linux_arm64/OctoBot_arm64 bin/OctoBot_linux_arm64
           mv OctoBot_macos_arm64/OctoBot_arm64 bin/OctoBot_macos_arm64
 
       - name: Compute hashes
         id: hashes
         run: |
           echo ::set-output name=octobot_linux_x64_hash::$(openssl sha256 ./bin/OctoBot_linux_x64 | awk '{print $2}')
-          echo ::set-output name=octobot_linux_arm64_hash::$(openssl sha256 ./bin/OctoBot_linux_arm64 | awk '{print $2}')
+          # echo ::set-output name=octobot_linux_arm64_hash::$(openssl sha256 ./bin/OctoBot_linux_arm64 | awk '{print $2}')
           echo ::set-output name=octobot_macos_arm64_hash::$(openssl sha256 ./bin/OctoBot_macos_arm64 | awk '{print $2}')
           echo ::set-output name=octobot_windows_x64_hash::$(openssl sha256 ./bin/OctoBot_windows_x64.exe | awk '{print $2}')
 
@@ -1220,7 +1264,6 @@ jobs:
             | ------------- |:-------------:|:-------------:|
             | Windows x64 | [Download](https://github.com/${{ github.repository_owner }}/OctoBot/releases/download/${{ steps.vars.outputs.tag }}/OctoBot_windows_x64.exe) | ${{ steps.hashes.outputs.octobot_windows_x64_hash }} |
             | Linux x64 | [Download](https://github.com/${{ github.repository_owner }}/OctoBot/releases/download/${{ steps.vars.outputs.tag }}/OctoBot_linux_x64) | ${{ steps.hashes.outputs.octobot_linux_x64_hash }} |
-            | Linux arm64 | [Download](https://github.com/${{ github.repository_owner }}/OctoBot/releases/download/${{ steps.vars.outputs.tag }}/OctoBot_linux_arm64) | ${{ steps.hashes.outputs.octobot_linux_arm64_hash }} |
             | MacOS arm64 | [Download](https://github.com/${{ github.repository_owner }}/OctoBot/releases/download/${{ steps.vars.outputs.tag }}/OctoBot_macos_arm64) | ${{ steps.hashes.outputs.octobot_macos_arm64_hash }} |
 
       - name: Upload Release Asset - OctoBot_windows_x64
@@ -1243,15 +1286,15 @@ jobs:
           asset_name: OctoBot_linux_x64
           asset_content_type: application/x-binary
 
-      - name: Upload Release Asset - OctoBot_linux_arm64
-        uses: actions/upload-release-asset@v1
-        env:
-          GITHUB_TOKEN: ${{ secrets.AUTH_TOKEN }}
-        with:
-          upload_url: ${{ steps.create_release.outputs.upload_url }}
-          asset_path: ./bin/OctoBot_linux_arm64
-          asset_name: OctoBot_linux_arm64
-          asset_content_type: application/x-binary
+      # - name: Upload Release Asset - OctoBot_linux_arm64
+      #   uses: actions/upload-release-asset@v1
+      #   env:
+      #     GITHUB_TOKEN: ${{ secrets.AUTH_TOKEN }}
+      #   with:
+      #     upload_url: ${{ steps.create_release.outputs.upload_url }}
+      #     asset_path: ./bin/OctoBot_linux_arm64
+      #     asset_name: OctoBot_linux_arm64
+      #     asset_content_type: application/x-binary
 
       - name: Upload Release Asset - OctoBot_macos_arm64
         uses: actions/upload-release-asset@v1

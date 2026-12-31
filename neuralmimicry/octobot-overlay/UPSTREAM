@@ -1,5 +1,5 @@
 # Upstream OctoBot ref the patch queue is generated against (production pin:
 # swarmhpc continuum_tenant_octobot_repo_version / host_vars/spirit.yml).
 repo=https://github.com/Drakkar-Software/OctoBot.git
-ref=c45fdc2c95c5bd3d649251fa90c327e2e8f86b00
-release=3.0.0-beta3
+ref=817169fac192a19cf36614fcddd2d9889706ec80
+release=3.0.0

@@ -77,6 +77,10 @@ diff_rules:
       - ".cursor/skills/cloud-roadmap/SKILL.md"
       - ".cursor/skills/octobot-cloud/SKILL.md"
       - ".github/workflows/main.yml"
+      # Image builds: packages can only get into an image by installing them
+      # there. Nothing in these two files runs when a container starts.
+      - "Dockerfile"
+      - "neuralmimicry/rollback/prepare-context.sh"
       - "tools/tests/extended_linter/**"
     patterns:
       - '\bpip3?\s+install\b'
