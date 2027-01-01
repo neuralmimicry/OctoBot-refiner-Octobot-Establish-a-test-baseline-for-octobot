@@ -60,3 +60,9 @@ patches/0056-gail-order-cancel-status-test.patch tests
 patches/0057-gail-contract-test.patch tests
 patches/0058-whole-state-files.patch build
 patches/0059-whole-state-files-test.patch tests
+patches/0060-keep-holdings-without-usable-balance.patch build
+patches/0061-keep-holdings-without-usable-balance-test.patch tests
+patches/0062-refuse-unknown-order-types.patch build
+patches/0063-refuse-unknown-order-types-test.patch tests
+patches/0064-send-a-gail-order-once.patch build
+patches/0065-send-a-gail-order-once-test.patch tests

@@ -1,0 +1,978 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NeuralMimicry overlay <overlay@neuralmimicry.ai>
+Date: Thu, 31 Dec 2026 16:00:00 +0000
+Subject: [PATCH] test that a Gail order is sent once
+
+Tag: tests
+Ansible task: none
+
+OctoBot's exchange classes and ccxt clients talk to a local server that stands in
+for the exchange. It counts the orders that arrive, for every kind of answer, on
+both exchanges, for market and maker only orders.
+
+---
+ .../tests/test_neuralmimicry_gail_order_cancel.py  |   8 +-
+ .../test_neuralmimicry_gail_order_single_send.py   | 878 +++++++++++++++++++++
+ .../test_neuralmimicry_gail_order_unconfirmed.py   |   7 +-
+ 3 files changed, 886 insertions(+), 7 deletions(-)
+ create mode 100644 packages/tentacles/Services/Interfaces/web_interface/tests/test_neuralmimicry_gail_order_single_send.py
+
+diff --git a/packages/tentacles/Services/Interfaces/web_interface/tests/test_neuralmimicry_gail_order_cancel.py b/packages/tentacles/Services/Interfaces/web_interface/tests/test_neuralmimicry_gail_order_cancel.py
+index 78646d01eadf243e6f319d18fd3e2cf044d97ab6..1ad8190c01d8f02802ba72241c8b456d5abc9fe3 100644
+--- a/packages/tentacles/Services/Interfaces/web_interface/tests/test_neuralmimicry_gail_order_cancel.py
++++ b/packages/tentacles/Services/Interfaces/web_interface/tests/test_neuralmimicry_gail_order_cancel.py
+@@ -16,6 +16,7 @@ import decimal
+ import os
+ from unittest import mock
+ 
++import ccxt
+ import pytest
+ import pytest_asyncio
+ 
+@@ -490,12 +491,13 @@ async def test_invalid_post_only_orders_are_refused(simulated_exchange_manager,
+ 
+ 
+ def _refuse_as_taking(**_):
+-    # what RestExchange raises for ccxt.OrderImmediatelyFillable
++    # what RestExchange raises for ccxt.OrderImmediatelyFillable, word for word: ccxt drops the code
+     # (binance {"code":-2010,"msg":"Order would immediately match and take."})
+     raise trading_errors.ExchangeOrderInstantTriggerError(
+-        "Error when handling order binance Order would immediately match and take. Exchange is refusing this "
++        "Error when handling order ob_binance Order would immediately match and take.. "
++        "Exchange is refusing this "
+         "order request because associated order would instantly trigger."
+-    )
++    ) from ccxt.OrderImmediatelyFillable("ob_binance Order would immediately match and take.")
+ 
+ 
+ async def test_post_only_order_that_would_take_is_a_definite_refusal(simulated_exchange_manager):
+diff --git a/packages/tentacles/Services/Interfaces/web_interface/tests/test_neuralmimicry_gail_order_single_send.py b/packages/tentacles/Services/Interfaces/web_interface/tests/test_neuralmimicry_gail_order_single_send.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..e7f91765a5b7d5ddbd49da5d9f2a112102063f31
+--- /dev/null
++++ b/packages/tentacles/Services/Interfaces/web_interface/tests/test_neuralmimicry_gail_order_single_send.py
+@@ -0,0 +1,878 @@
++#  NeuralMimicry overlay regression test: one Gail order request sends one order
++#  to the exchange, and only an answer the exchange documents as a refusal of
++#  that order is reported as "not created" (HTTP 4xx).
++#
++#  Found in local trials, 31 Dec 2026: an exchange took and filled a sale but
++#  answered HTTP 500 without a text. OctoBot sent the sale a second time. It was
++#  filled twice, or, with the second one refused as too small, reported as an
++#  order that was never created.
++#
++#  These tests use OctoBot's own exchange classes and ccxt clients against a
++#  local HTTP server standing in for the exchange. Orders are counted there: a
++#  second send counts wherever it comes from.
++#
++#  This library is free software; you can redistribute it and/or
++#  modify it under the terms of the GNU Lesser General Public
++#  License as published by the Free Software Foundation; either
++#  version 3.0 of the License, or (at your option) any later version.
++import asyncio
++import dataclasses
++import decimal
++import json
++import os
++import re
++import time
++import typing
++import unittest.mock as mock
++import urllib.parse
++
++import aiohttp.test_utils
++import aiohttp.web
++import cachetools
++import ccxt
++import pytest
++import pytest_asyncio
++
++import async_channel.util as channel_util
++import octobot.enums
++import octobot_backtesting.api as backtesting_api
++import octobot_commons.constants as commons_constants
++import octobot_commons.tests.test_config as test_config
++import octobot_tentacles_manager.api as tentacles_manager_api
++import octobot_trading.api as trading_api
++import octobot_trading.enums as trading_enums
++import octobot_trading.errors as trading_errors
++import octobot_trading.exchange_channel as exchanges_channel
++import octobot_trading.exchanges as exchanges
++import octobot_trading.exchanges.connectors.ccxt.ccxt_clients_cache as ccxt_clients_cache
++
++import tentacles.Services.Interfaces.web_interface.errors as web_interface_errors
++import tentacles.Services.Interfaces.web_interface.models.trading as trading_model
++import tentacles.Services.Interfaces.web_interface.tests as web_interface_tests
++import tentacles.Trading.Exchange.binance.binance_exchange as binance_exchange
++import tentacles.Trading.Exchange.bitget.bitget_exchange as bitget_exchange
++import tentacles.Trading.Exchange.kucoin.kucoin_exchange as kucoin_exchange
++import tentacles.Trading.Exchange.okx.okx_exchange as okx_exchange
++import tests.test_utils.config as test_utils_config
++import tests.test_utils.test_exchanges as test_exchanges
++
++
++pytestmark = pytest.mark.asyncio
++
++EXCHANGE_CLASSES = {"binance": binance_exchange.Binance, "bitget": bitget_exchange.Bitget}
++# where each exchange takes spot orders. An order sent anywhere else fails the test
++ORDER_PATHS = {"binance": "/api/v3/order", "bitget": "/api/v2/spot/trade/place-order"}
++SYMBOL = "BTC/USDT"
++MARK_PRICE = decimal.Decimal("1000")
++LIMIT_PRICE = 900.0
++CLIENT_TIMEOUT_MS = 30000
++CLIENT_TIMEOUT_WITHOUT_AN_ANSWER_MS = 1000
++# Texts Gail relies on: a change here needs a change there
++UNKNOWN = "OctoBot did not return the created Gail order"
++UNCONFIRMED_DETAIL = (
++    "The exchange accepted this order but OctoBot could not confirm it. "
++    "Look it up by its exchange order id, do not send it again"
++)
++
++
++@dataclasses.dataclass
++class Answer:
++    """What the exchange answers to one order. taken: it created the order, whatever it answers."""
++    status: int = 200
++    body: typing.Union[str, dict, None] = None
++    taken: bool = False
++    silent: bool = False
++    closed: bool = False
++    after: float = 0
++
++
++class ExchangeStandIn:
++    """Counts the orders that arrive (sent) and those it created (taken), and answers as told."""
++
++    def __init__(self, name):
++        self.name = name
++        self.answers: list[Answer] = []   # to the next orders, then all are created and confirmed
++        self.answer_by_size: dict[float, Answer] = {}
++        self.sent: list[dict] = []
++        self.taken: list[dict] = []
++        self.markets_requests = 0
++        self.failing_markets_requests = 0
++        self.min_cost = "5"
++        self.min_cost_after_an_order: typing.Optional[str] = None
++        self.unexpected_requests: list[str] = []
++        self.order_lookups: list[str] = []
++        self.lookup_answer: typing.Optional[Answer] = None
++        self.released = asyncio.Event()
++
++    async def handle(self, request: aiohttp.web.Request) -> aiohttp.web.StreamResponse:
++        text = await request.text()
++        args = dict(request.query)
++        args.update(json.loads(text) if text.startswith("{") else dict(urllib.parse.parse_qsl(text)))
++        if request.method == "POST" and request.path == ORDER_PATHS[self.name] and self._is_complete_order(args):
++            return await self._answer_order(request, args)
++        if request.method == "GET" and "orderId" in args:
++            self.order_lookups.append(args["orderId"])
++            if self.lookup_answer:
++                return aiohttp.web.json_response(self.lookup_answer.body, status=self.lookup_answer.status)
++        reply = (self._binance if self.name == "binance" else self._bitget)(request.path, args)
++        if reply is None:
++            self.unexpected_requests.append(f"{request.method} {request.path}")
++            return aiohttp.web.Response(status=404)
++        return reply if isinstance(reply, aiohttp.web.StreamResponse) else aiohttp.web.json_response(reply)
++
++    @staticmethod
++    def _is_complete_order(args):
++        return args.get("symbol") == "BTCUSDT" and str(args.get("side")).lower() in ("buy", "sell") \
++            and float(args.get("quantity") or args.get("size") or 0) > 0
++
++    async def _answer_order(self, request, args):
++        size = float(args.get("quantity") or args.get("size") or 0)
++        self.sent.append(args)
++        if self.min_cost_after_an_order:
++            self.min_cost = self.min_cost_after_an_order
++        answer = self.answer_by_size.get(size) or (self.answers.pop(0) if self.answers else Answer(taken=True))
++        if answer.taken:
++            self.taken.append(args)
++        order_id = str(1000 + len(self.taken))
++        await asyncio.sleep(answer.after)
++        if answer.silent:
++            await self.released.wait()
++        if answer.closed:
++            request.transport.abort()
++        if answer.body is None and answer.status == 200:
++            return aiohttp.web.json_response(
++                self._binance_order(order_id, args) if self.name == "binance"
++                else self._bitget_reply({"orderId": order_id, "clientOid": args.get("clientOid", "")})
++            )
++        if isinstance(answer.body, dict):
++            return aiohttp.web.json_response(answer.body, status=answer.status)
++        return aiohttp.web.Response(
++            text=answer.body or "", status=answer.status,
++            content_type="text/html" if (answer.body or "").startswith("<") else "text/plain"
++        )
++
++    def _markets(self, markets):
++        self.markets_requests += 1
++        if self.failing_markets_requests:
++            self.failing_markets_requests -= 1
++            return aiohttp.web.Response(status=503, text="Service Unavailable")
++        return markets
++
++    def _binance(self, path, args):
++        if path == "/api/v3/time":
++            return {"serverTime": int(time.time() * 1000)}
++        if path == "/api/v3/exchangeInfo":
++            return self._markets({"timezone": "UTC", "serverTime": 1, "exchangeFilters": [], "symbols": [{
++                "symbol": "BTCUSDT", "status": "TRADING", "baseAsset": "BTC", "baseAssetPrecision": 8,
++                "quoteAsset": "USDT", "quotePrecision": 8, "quoteAssetPrecision": 8,
++                "orderTypes": ["LIMIT", "LIMIT_MAKER", "MARKET"], "quoteOrderQtyMarketAllowed": True,
++                "isSpotTradingAllowed": True, "isMarginTradingAllowed": False, "filters": [
++                    {"filterType": "PRICE_FILTER", "minPrice": "0.01", "maxPrice": "1000000", "tickSize": "0.01"},
++                    {"filterType": "LOT_SIZE", "minQty": "0.00001", "maxQty": "9000", "stepSize": "0.00001"},
++                    {"filterType": "NOTIONAL", "minNotional": self.min_cost, "applyMinToMarket": True,
++                     "maxNotional": "9000000", "applyMaxToMarket": False, "avgPriceMins": 5},
++                ], "permissions": [], "permissionSets": [["SPOT"]],
++            }]})
++        if path == "/api/v3/order":
++            return self._binance_order(args["orderId"], self.taken[int(args["orderId"]) - 1001])
++        if path.startswith("/sapi/"):
++            return []
++        if path.startswith(("/fapi/", "/dapi/", "/eapi/")):
++            return {"timezone": "UTC", "serverTime": 1, "exchangeFilters": [], "assets": [], "symbols": []}
++        return None
++
++    @staticmethod
++    def _binance_order(order_id, args):
++        return {
++            "symbol": args["symbol"], "orderId": int(order_id), "orderListId": -1, "clientOrderId": "standin",
++            "price": args.get("price", "0"), "origQty": args.get("quantity", "0"), "executedQty": "0",
++            "cummulativeQuoteQty": "0", "status": "NEW", "timeInForce": "GTC", "type": args["type"],
++            "side": args["side"], "time": int(time.time() * 1000), "updateTime": int(time.time() * 1000),
++            "transactTime": int(time.time() * 1000), "fills": [],
++        }
++
++    @staticmethod
++    def _bitget_reply(data):
++        return {"code": "00000", "msg": "success", "requestTime": int(time.time() * 1000), "data": data}
++
++    def _bitget(self, path, args):
++        path = path.removeprefix("/api/v2/")
++        if path == "public/time":
++            return self._bitget_reply({"serverTime": str(int(time.time() * 1000))})
++        if path == "spot/public/coins":
++            return self._bitget_reply([{"coinId": str(i), "coin": coin, "transfer": "true", "chains": []}
++                                       for i, coin in enumerate(("BTC", "USDT"))])
++        if path == "spot/public/symbols":
++            return self._markets(self._bitget_reply([{
++                "symbol": "BTCUSDT", "baseCoin": "BTC", "quoteCoin": "USDT", "minTradeAmount": "0",
++                "maxTradeAmount": "900000000", "takerFeeRate": "0.002", "makerFeeRate": "0.002", "pricePrecision": "2",
++                "quantityPrecision": "6", "quotePrecision": "8", "status": "online", "minTradeUSDT": self.min_cost,
++            }]))
++        if path == "spot/trade/orderInfo":
++            args_of_order = self.taken[int(args["orderId"]) - 1001]
++            return self._bitget_reply([{
++                "userId": "1", "symbol": "BTCUSDT", "orderId": args["orderId"], "clientOid": "standin",
++                "price": args_of_order.get("price", "0"), "size": args_of_order["size"],
++                "orderType": args_of_order["orderType"], "side": args_of_order["side"], "status": "live",
++                "priceAvg": args_of_order.get("price", "0"), "baseVolume": "0", "quoteVolume": "0",
++                "cTime": str(int(time.time() * 1000)), "uTime": str(int(time.time() * 1000)),
++            }])
++        if path == "/api/v3/account/settings":
++            # ccxt asks once which kind of account this is: it takes any error as "not a unified account"
++            return aiohttp.web.json_response(_bitget_error("40000", "not a unified account"), status=400)
++        if path.startswith(("mix/", "margin/")):
++            return self._bitget_reply([])
++        return None
++
++
++@dataclasses.dataclass
++class Harness:
++    """A simulated trader whose real-order path goes through the exchange class to the stand-in."""
++    exchange_manager: exchanges.ExchangeManager
++    exchange: exchanges.RestExchange
++    stand_in: ExchangeStandIn
++
++
++def _isolate_markets_caches(monkeypatch):
++    # the stand-in knows one market only: other tests must not get it
++    for name in (
++        "_MARKETS_BY_EXCHANGE", "_SHARED_MARKETS_EXCHANGE_BY_EXCHANGE", "_AUTH_MARKETS_BY_EXCHANGE",
++        "_AUTH_SHARED_MARKETS_EXCHANGE_BY_EXCHANGE", "_TIME_DIFFERENCE_BY_EXCHANGE",
++    ):
++        monkeypatch.setattr(ccxt_clients_cache, name, cachetools.TTLCache(maxsize=50, ttl=3600))
++
++
++async def _exchange_of(name, config, server):
++    config[commons_constants.CONFIG_EXCHANGES][name] = {}   # no keys: the stand-in takes any
++    exchange_manager = test_exchanges.get_test_exchange_manager(config, name)
++    exchange_manager.tentacles_setup_config = test_utils_config.get_tentacles_setup_config()
++    exchange_manager.is_simulated = True
++    exchange_manager.use_cached_markets = False
++    exchange = EXCHANGE_CLASSES[name](config, exchange_manager, None)
++    exchange_manager.exchange = exchange
++    connector = exchange.connector
++    connector.client.apiKey = connector.client.secret = connector.client.password = "stand-in"
++    connector.is_authenticated = True
++    connector.client.timeout = CLIENT_TIMEOUT_MS
++    connector.client.urls["api"] = {
++        key: re.sub(r"^https://[^/]+", f"http://127.0.0.1:{server.port}", url)
++        for key, url in connector.client.urls["api"].items()
++    }
++    await connector.load_symbol_markets(reload=True)
++    return exchange
++
++
++@pytest_asyncio.fixture(params=["binance", "bitget"])
++async def harness(request, monkeypatch):
++    _isolate_markets_caches(monkeypatch)
++    tentacles_manager_api.reload_tentacle_info()
++    config = test_config.load_test_config()
++    portfolio = config[commons_constants.CONFIG_SIMULATOR][commons_constants.CONFIG_STARTING_PORTFOLIO]
++    portfolio["USDT"] = 2000.0
++    portfolio["BTC"] = 1.0
++    exchange_manager = test_exchanges.get_test_exchange_manager(config, "binance")
++    exchange_manager.tentacles_setup_config = test_utils_config.get_tentacles_setup_config()
++    exchange_manager.is_simulated = True
++    exchange_manager.is_backtesting = True
++    exchange_manager.use_cached_markets = False
++    backtesting = await backtesting_api.initialize_backtesting(
++        config,
++        exchange_ids=[exchange_manager.id],
++        matrix_id=None,
++        data_files=[os.path.join(test_config.TEST_CONFIG_FOLDER,
++                                 "AbstractExchangeHistoryCollector_1586017993.616272.data")])
++    simulator = exchange_manager.exchange = exchanges.ExchangeSimulator(
++        exchange_manager.config, exchange_manager, backtesting
++    )
++    stand_in = ExchangeStandIn(request.param)
++    app = aiohttp.web.Application()
++    app.router.add_route("*", "/{path:.*}", stand_in.handle)
++    server = aiohttp.test_utils.TestServer(app, host="127.0.0.1")
++    await server.start_server()
++    exchange = None
++    try:
++        await simulator.initialize()
++        for channel_type in (exchanges_channel.ExchangeChannel, exchanges_channel.TimeFrameExchangeChannel):
++            await channel_util.create_all_subclasses_channel(
++                channel_type, exchanges_channel.set_chan, exchange_manager=exchange_manager
++            )
++        trader = exchanges.TraderSimulator(config, exchange_manager)
++        await trader.initialize()
++        trading_api.force_set_mark_price(exchange_manager, SYMBOL, MARK_PRICE)
++        exchange = await _exchange_of(request.param, config, server)
++        exchange_manager.exchange_name = request.param
++        exchange_manager.exchange_class_string = request.param   # the name orders are addressed to
++        # otherwise every order is refused before it is sent, and "nothing was sent" is always true
++        assert trading_api.get_exchange_name(exchange_manager) == stand_in.name
++        monkeypatch.setattr(simulator, "create_order", exchange.create_order)
++        monkeypatch.setattr(simulator, "get_market_status", exchange.get_market_status)
++        trader.simulate = False     # Trader._create_new_order sends orders to exchange.create_order
++        monkeypatch.setattr(trading_model.interfaces_util, "get_exchange_managers", lambda: [exchange_manager])
++        loop = asyncio.get_running_loop()
++        monkeypatch.setattr(
++            trading_model.interfaces_util, "run_in_bot_main_loop",
++            # as in the bot: longer than the time an order gets to be confirmed
++            lambda coroutine, **_: asyncio.run_coroutine_threadsafe(coroutine, loop).result(
++                commons_constants.DEFAULT_FUTURE_TIMEOUT
++            )
++        )
++        yield Harness(exchange_manager, exchange, stand_in)
++        assert stand_in.unexpected_requests == []
++    finally:
++        stand_in.released.set()
++        exchange_manager.trader.simulate = True
++        if exchange is not None:
++            await exchange.connector.client.close()
++        await server.close()
++        for importer in backtesting_api.get_importers(simulator.backtesting):
++            await backtesting_api.stop_importer(importer)
++        await simulator.backtesting.stop()
++        await exchange_manager.stop()
++
++
++def _market_sell(stand_in, amount_usd=25.0):
++    # The canonical body Gail posts to /api/orders?action=create_order
++    return {
++        "exchange": stand_in.name, "symbol": SYMBOL, "side": "sell", "type": "market", "order_type": "market",
++        "amount": amount_usd, "amount_usd": amount_usd, "price": None,
++    }
++
++
++def _limit_buy(stand_in, amount_usd=25.0):
++    return {
++        "exchange": stand_in.name, "symbol": SYMBOL, "side": "buy", "type": "limit", "order_type": "limit",
++        "amount": amount_usd, "amount_usd": amount_usd, "price": LIMIT_PRICE,
++    }
++
++
++def _maker_only_buy(stand_in, amount_usd=25.0):
++    return {**_limit_buy(stand_in, amount_usd), "post_only": True}
++
++
++def _kinds_sent(stand_in):
++    """The orders that arrived at the exchange, in the exchange's own words."""
++    if stand_in.name == "binance":
++        return [(order["side"], order["type"]) for order in stand_in.sent]
++    return [(order["side"], order["orderType"], order.get("force")) for order in stand_in.sent]
++
++
++MAKER_ONLY_BUY_SENT = {"binance": ("BUY", "LIMIT_MAKER"), "bitget": ("buy", "limit", "post_only")}
++
++
++async def _post(session, port, action, body):
++    async with session.post(f"http://localhost:{port}/api/orders?action={action}", json=body) as response:
++        text = await response.text()
++        try:
++            return response.status, json.loads(text)
++        except ValueError:
++            return response.status, text
++
++
++class _Api:
++    def __init__(self):
++        self._interface = web_interface_tests.get_web_interface(False, octobot.enums.OctoBotDistribution.DEFAULT)
++        self._session = None
++        self._port = None
++
++    async def __aenter__(self):
++        self._port = (await self._interface.__aenter__()).port
++        self._session = aiohttp.ClientSession()
++        return self
++
++    async def __aexit__(self, *args):
++        await self._session.close()
++        await self._interface.__aexit__(*args)
++
++    async def create_order(self, body):
++        return await _post(self._session, self._port, "create_order", body)
++
++    async def create_orders(self, body):
++        return await _post(self._session, self._port, "create_orders", body)
++
++
++def _bitget_error(code, message):
++    return {"code": code, "msg": message, "requestTime": 1, "data": None}
++
++
++BAD_GATEWAY = "<html><head><title>502 Bad Gateway</title></head><body><h1>502 Bad Gateway</h1></body></html>"
++# The order exists, the answer does not say so
++LOST_ANSWERS = {
++    "500 without a text": Answer(500, "", taken=True),
++    "500 Internal Server Error": Answer(500, "Internal Server Error", taken=True),
++    "502": Answer(502, BAD_GATEWAY, taken=True),
++    "503": Answer(503, "Service Unavailable", taken=True),
++    "504": Answer(504, "Gateway Timeout", taken=True),
++    "no answer": Answer(taken=True, silent=True),
++    "connection closed": Answer(taken=True, closed=True),
++    "200 with a web page": Answer(200, "<html><head><title>Just a moment</title></head></html>", taken=True),
++    "200 without an order": Answer(200, {}, taken=True),
++}
++LOST_ANSWERS_OF = {
++    # https://github.com/binance/binance-spot-api-docs/blob/master/errors.md
++    "binance": {
++        "500 -1000 unknown error": Answer(
++            500, {"code": -1000, "msg": "An unknown error occurred while processing the request."}, taken=True),
++        "400 -1006 execution status unknown": Answer(400, {
++            "code": -1006,
++            "msg": "An unexpected response was received from the message bus. Execution status unknown."}, taken=True),
++        "408 -1007 execution status unknown": Answer(408, {
++            "code": -1007, "msg": "Timeout waiting for response from backend server. Send status unknown; "
++                                  "execution status unknown."}, taken=True),
++        "400 a code nobody knows": Answer(400, {"code": -9999, "msg": "Something new."}, taken=True),
++    },
++    # https://www.bitget.com/docs/classic/error-code/restapi
++    "bitget": {
++        # ccxt: AuthenticationError
++        "400 40010 timed out": Answer(400, _bitget_error("40010", "Request timed out"), taken=True),
++        "400 40015 abnormal": Answer(
++            400, _bitget_error("40015", "System is abnormal, please try again later"), taken=True),
++        "500 40725 service error": Answer(500, _bitget_error("40725", "service return an error"), taken=True),
++        "200 40725 service error": Answer(200, _bitget_error("40725", "service return an error"), taken=True),
++        "400 45001 unknown error": Answer(400, _bitget_error("45001", "Unknown error"), taken=True),
++        # ccxt: InvalidOrder
++        "400 40808 parameter verification": Answer(
++            400, _bitget_error("40808", "Parameter verification exception"), taken=True),
++        "400 a code nobody knows": Answer(400, _bitget_error("99999", "Something new"), taken=True),
++    },
++}
++# Refusals that must not become a 4xx yet: Gail sends an order again in another form after a 4xx it does not know
++OTHER_REFUSALS_OF = {
++    "binance": {
++        "400 -2010 funds": Answer(
++            400, {"code": -2010, "msg": "Account has insufficient balance for requested action."}),
++        "401 -2015 permission": Answer(
++            401, {"code": -2015, "msg": "Invalid API-key, IP, or permissions for action."}),
++        "400 -1121 symbol": Answer(400, {"code": -1121, "msg": "Invalid symbol."}),
++        "429 -1003 too many": Answer(429, {"code": -1003, "msg": "Too many requests."}),
++        "400 -1021 time": Answer(
++            400, {"code": -1021, "msg": "Timestamp for this request is outside of the recvWindow."}),
++        "400 -1013 another filter": Answer(400, {"code": -1013, "msg": "Filter failure: PERCENT_PRICE_BY_SIDE"}),
++        "400 the text of a refusal, another code": Answer(400, {"code": -2010, "msg": "Filter failure: NOTIONAL"}),
++    },
++    "bitget": {
++        "400 43012 funds": Answer(400, _bitget_error("43012", "Insufficient balance")),
++        "400 40018 address": Answer(400, _bitget_error("40018", "Invalid IP")),
++        "400 40014 permission": Answer(400, _bitget_error("40014", "Incorrect permissions")),
++        "400 40102 symbol": Answer(400, _bitget_error("40102", "Trading pair does not exist")),
++        "429 too many": Answer(429, _bitget_error("429", "Too Many Requests")),
++        "400 the text of a refusal, another code": Answer(
++            400, _bitget_error("40808", "less than the minimum amount 5 USDT")),
++    },
++}
++TOO_SMALL_OF = {
++    "binance": {
++        "NOTIONAL": Answer(400, {"code": -1013, "msg": "Filter failure: NOTIONAL"}),
++        "LOT_SIZE": Answer(400, {"code": -1013, "msg": "Filter failure: LOT_SIZE"}),
++    },
++    "bitget": {"45110": Answer(400, _bitget_error("45110", "less than the minimum amount 5 USDT"))},
++}
++WOULD_TAKE_TEXT = "Order would immediately match and take."
++WOULD_TAKE = Answer(400, {"code": -2010, "msg": WOULD_TAKE_TEXT})
++
++
++@pytest.mark.parametrize("request_body", [_market_sell, _maker_only_buy])
++async def test_an_answer_that_is_no_refusal_leads_to_one_send_and_a_500(harness, request_body):
++    stand_in = harness.stand_in
++    # one row per answer: OctoBot's status, its text, how often the order was sent
++    rows, expected = {}, {}
++    async with _Api() as api:
++        for name, answer in {
++            **LOST_ANSWERS, **LOST_ANSWERS_OF[stand_in.name], **OTHER_REFUSALS_OF[stand_in.name]
++        }.items():
++            stand_in.sent.clear()
++            stand_in.answers = [answer]
++            harness.exchange.connector.client.timeout = (
++                CLIENT_TIMEOUT_WITHOUT_AN_ANSWER_MS if answer.silent else CLIENT_TIMEOUT_MS
++            )
++            status, reply = await api.create_order(request_body(stand_in))
++            rows[name] = status, reply, len(stand_in.sent)
++            expected[name] = 500, UNKNOWN, 1
++    assert rows == expected
++    assert harness.exchange_manager.exchange_personal_data.orders_manager.get_open_orders() == []
++
++
++@pytest.mark.parametrize("request_body", [_market_sell, _maker_only_buy])
++async def test_an_order_the_exchange_took_is_never_reported_as_refused(harness, request_body):
++    # The order is taken, the answer is lost. A second send would be refused: that refusal says nothing about the
++    # first order.
++    stand_in = harness.stand_in
++    refusals = {**TOO_SMALL_OF[stand_in.name], **OTHER_REFUSALS_OF[stand_in.name]}
++    if stand_in.name == "binance":
++        refusals["maker only would fill"] = WOULD_TAKE
++    rows, expected = {}, {}
++    async with _Api() as api:
++        for name, refusal in refusals.items():
++            stand_in.sent.clear()
++            stand_in.taken.clear()
++            stand_in.answers = [Answer(500, "", taken=True), refusal]
++            status, reply = await api.create_order(request_body(stand_in))
++            rows[name] = status, reply, len(stand_in.sent), len(stand_in.taken)
++            expected[name] = 500, UNKNOWN, 1, 1
++    assert rows == expected
++
++
++@pytest.mark.parametrize("request_body", [_market_sell, _maker_only_buy])
++async def test_a_too_small_order_is_a_422_with_the_new_limits(harness, request_body):
++    stand_in = harness.stand_in
++    async with _Api() as api:
++        for minimum, refusal in enumerate(TOO_SMALL_OF[stand_in.name].values(), start=30):
++            stand_in.sent.clear()
++            stand_in.answers = [refusal]
++            stand_in.min_cost, stand_in.min_cost_after_an_order = "5", str(minimum)
++            await harness.exchange.connector.load_symbol_markets(reload=True)
++            markets_requests = stand_in.markets_requests
++            status, reply = await api.create_order(request_body(stand_in))
++
++            assert (status, len(stand_in.sent)) == (422, 1), reply
++            assert reply["reason"] == "below_exchange_minimum"
++            assert reply["checked_by"] == "exchange"
++            assert reply["exchange"] == stand_in.name
++            # the exchange's rules were read again: the reply has the limits of now
++            assert stand_in.markets_requests == markets_requests + 1
++            assert reply["min_cost"] == minimum
++
++
++async def test_a_too_small_order_stays_a_422_when_the_limits_cannot_be_read_again(harness):
++    stand_in = harness.stand_in
++    stand_in.answers = list(TOO_SMALL_OF[stand_in.name].values())[:1]
++    stand_in.min_cost_after_an_order = "30"
++    stand_in.failing_markets_requests = 100
++    async with _Api() as api:
++        status, reply = await api.create_order(_market_sell(stand_in))
++
++    assert (status, len(stand_in.sent)) == (422, 1), reply
++    assert reply["reason"] == "below_exchange_minimum"
++    assert reply["checked_by"] == "exchange"
++    assert reply["min_cost"] == 5
++
++
++async def test_an_order_octobot_refuses_itself_is_never_sent(harness):
++    async with _Api() as api:
++        status, reply = await api.create_order(_limit_buy(harness.stand_in, amount_usd=2.5))
++
++    assert status == 422
++    assert reply["reason"] == "below_exchange_minimum"
++    # "octobot" is the proof that the exchange never saw the order
++    assert reply["checked_by"] == "octobot"
++    assert harness.stand_in.sent == []
++
++    # the same order, large enough, does arrive: the stand-in would have seen the small one
++    async with _Api() as api:
++        status, reply = await api.create_order(_limit_buy(harness.stand_in))
++    assert (status, len(harness.stand_in.sent)) == (200, 1), reply
++
++
++@pytest.mark.parametrize("harness", ["binance"], indirect=True)
++async def test_only_the_maker_only_refusal_of_a_maker_only_order_is_a_422(harness):
++    stand_in = harness.stand_in
++    async with _Api() as api:
++        stand_in.answers = [WOULD_TAKE]
++        status, reply = await api.create_order(_maker_only_buy(stand_in))
++        assert (status, _kinds_sent(stand_in)) == (422, [MAKER_ONLY_BUY_SENT["binance"]]), reply
++        assert reply["reason"] == "post_only_would_take"
++        assert reply["checked_by"] == "exchange"
++
++        # not asked for: no known refusal
++        for request_body, kind in ((_market_sell, ("SELL", "MARKET")), (_limit_buy, ("BUY", "LIMIT"))):
++            stand_in.sent.clear()
++            stand_in.answers = [WOULD_TAKE]
++            assert await api.create_order(request_body(stand_in)) == (500, UNKNOWN)
++            assert _kinds_sent(stand_in) == [kind]
++
++
++NOT_THE_WHOLE_REFUSAL_OF = {
++    "binance": {
++        "text added after it": Answer(400, {"code": -2010, "msg": f"{WOULD_TAKE_TEXT} Order status unknown."}),
++        "text added before it": Answer(400, {"code": -2010, "msg": f"Order 1001: {WOULD_TAKE_TEXT}"}),
++        "without the full stop": Answer(400, {"code": -2010, "msg": WOULD_TAKE_TEXT[:-1]}),
++        "other letters": Answer(400, {"code": -2010, "msg": WOULD_TAKE_TEXT.lower()}),
++        "a space after it": Answer(400, {"code": -2010, "msg": f"{WOULD_TAKE_TEXT} "}),
++        "no json": Answer(400, WOULD_TAKE_TEXT),
++        "in another field": Answer(400, {"code": -2010, "msg": "Order rejected.", "data": WOULD_TAKE_TEXT}),
++        # ccxt gives this answer the same error class
++        "the same class": Answer(400, {"code": -2021, "msg": "Order would immediately trigger."}),
++    },
++    # not an answer of this exchange, whatever its code
++    "bitget": {
++        "a code nobody knows": Answer(400, _bitget_error("99999", WOULD_TAKE_TEXT)),
++        "a code ccxt knows": Answer(400, _bitget_error("40808", WOULD_TAKE_TEXT)),
++        "as binance writes it": WOULD_TAKE,
++    },
++}
++
++
++async def test_only_the_whole_maker_only_refusal_counts(harness):
++    stand_in = harness.stand_in
++    rows, expected = {}, {}
++    async with _Api() as api:
++        for name, answer in NOT_THE_WHOLE_REFUSAL_OF[stand_in.name].items():
++            stand_in.sent.clear()
++            stand_in.answers = [answer]
++            rows[name] = *await api.create_order(_maker_only_buy(stand_in)), _kinds_sent(stand_in)
++            expected[name] = 500, UNKNOWN, [MAKER_ONLY_BUY_SENT[stand_in.name]]
++    assert rows == expected
++
++
++@pytest.mark.parametrize("ccxt_message, expected_status", [
++    (f"ob_binance {WOULD_TAKE_TEXT}", 422),     # control: today's text
++    ('ob_binance {"code":-2010,"msg":"' + WOULD_TAKE_TEXT + '"}', 500),
++    (f"ob_binance -2010 {WOULD_TAKE_TEXT}", 500),
++    (f"ob_binance {WOULD_TAKE_TEXT} (-2010)", 500),
++    (WOULD_TAKE_TEXT, 500),
++    (f"ob_bitget {WOULD_TAKE_TEXT}", 500),
++    ("ob_binance", 500),
++    ("", 500),
++])
++@pytest.mark.parametrize("harness", ["binance"], indirect=True)
++async def test_another_text_from_ccxt_is_an_unknown_outcome(harness, monkeypatch, ccxt_message, expected_status):
++    # Another ccxt version may word this error differently: then it must not count as a refusal any more.
++    def _handle_errors(http_status, *_):
++        if http_status >= 400:
++            raise ccxt.OrderImmediatelyFillable(ccxt_message)
++
++    monkeypatch.setattr(harness.exchange.connector.client, "handle_errors", _handle_errors)
++    harness.stand_in.answers = [WOULD_TAKE]
++    async with _Api() as api:
++        status, reply = await api.create_order(_maker_only_buy(harness.stand_in))
++
++    assert (status, _kinds_sent(harness.stand_in)) == (expected_status, [MAKER_ONLY_BUY_SENT["binance"]]), reply
++
++
++@pytest.mark.parametrize("harness", ["binance"], indirect=True)
++async def test_the_maker_only_refusal_says_nothing_about_an_order_whose_id_is_known(harness, monkeypatch):
++    # The exchange created the order and gave its id only. The text comes as the answer to looking it up, so the order
++    # stays unconfirmed until OctoBot's time for that is over (shortened here).
++    stand_in = harness.stand_in
++    create_order = trading_api.create_order
++    monkeypatch.setattr(
++        trading_model.trading_api, "create_order",
++        lambda *args, **kwargs: create_order(*args, **kwargs, creation_timeout=3)
++    )
++    stand_in.answers = [Answer(200, {
++        "symbol": "BTCUSDT", "orderId": 1001, "orderListId": -1, "clientOrderId": "standin", "transactTime": 1
++    }, taken=True)]
++    stand_in.lookup_answer = WOULD_TAKE
++    async with _Api() as api:
++        status, reply = await api.create_order(_maker_only_buy(stand_in))
++
++    assert set(stand_in.order_lookups) == {"1001"}
++    assert (status, reply["exchange_order_id"], reply["status"]) == (202, "1001", "accepted_unconfirmed"), reply
++    assert (len(stand_in.sent), len(stand_in.taken)) == (1, 1)
++
++
++async def test_an_accepted_order_is_sent_once_and_returned(harness):
++    stand_in = harness.stand_in
++    async with _Api() as api:
++        status, reply = await api.create_order(_maker_only_buy(stand_in))
++
++    assert status == 200, reply
++    assert reply["exchange_order_id"] == "1001"
++    assert (len(stand_in.sent), len(stand_in.taken)) == (1, 1)
++    assert _kinds_sent(stand_in) == [MAKER_ONLY_BUY_SENT[stand_in.name]]
++
++
++async def test_a_batch_stops_at_the_first_unknown_outcome_and_names_what_was_sent(harness):
++    stand_in = harness.stand_in
++    batch = [_maker_only_buy(stand_in, amount_usd) for amount_usd in (20.0, 25.0, 30.0, 35.0)]
++    async with _Api() as api:
++        stand_in.answers = [Answer(taken=True), Answer(500, "", taken=True)]
++        status, reply = await api.create_orders(batch)
++        assert (status, len(stand_in.sent), len(stand_in.taken)) == (500, 2, 2), reply
++        assert reply["error"] == f"Created 1 of 4 orders, then: {UNKNOWN}"
++        assert [order["exchange_order_id"] for order in reply["created_orders"]] == ["1001"]
++        assert reply["stopped_by"] == {
++            "outcome": "unknown", "exchange": stand_in.name, "symbol": SYMBOL, "side": "buy"
++        }
++        assert reply["not_sent"] == 2
++
++        # the first outcome is unknown: nothing else is sent
++        stand_in.sent.clear()
++        stand_in.answers = [Answer(500, "", taken=True)]
++        status, reply = await api.create_orders(batch)
++        assert (status, len(stand_in.sent)) == (500, 1), reply
++        assert (reply["created_orders"], reply["stopped_by"]["outcome"], reply["not_sent"]) == ([], "unknown", 3)
++
++        # a refusal after a created order ends the batch too, and is no refusal of the batch
++        stand_in.sent.clear()
++        stand_in.answers = [Answer(taken=True), *list(TOO_SMALL_OF[stand_in.name].values())[:1]]
++        status, reply = await api.create_orders(batch)
++        assert (status, len(stand_in.sent)) == (500, 2), reply
++        assert (len(reply["created_orders"]), reply["stopped_by"]["outcome"], reply["not_sent"]) == (1, "refused", 2)
++
++        # nothing was created: a refusal
++        stand_in.sent.clear()
++        stand_in.answers = list(TOO_SMALL_OF[stand_in.name].values())[:1]
++        status, reply = await api.create_orders(batch)
++        assert (status, len(stand_in.sent), reply["reason"]) == (422, 1, "below_exchange_minimum")
++
++        # one order: the same answers as create_order
++        stand_in.sent.clear()
++        stand_in.answers = [Answer(500, "", taken=True)]
++        assert await api.create_orders(batch[:1]) == (500, UNKNOWN)
++        assert len(stand_in.sent) == 1
++
++
++def _instant_trigger_error():
++    error = trading_errors.ExchangeOrderInstantTriggerError(f"Error when handling order ob_binance {WOULD_TAKE_TEXT}.")
++    error.__cause__ = ccxt.OrderImmediatelyFillable(f"ob_binance {WOULD_TAKE_TEXT}")
++    return error
++
++
++@pytest.mark.parametrize("error, trigger, expected_status", [
++    # the portfolio already has the order: it is created and confirmed
++    (trading_errors.PortfolioNegativeValueError(
++        "Trying to update BTC with -0.025 but quantity was 0"), "trying to update", 200),
++    # the same text in another error
++    (RuntimeError("Trying to update BTC with -0.025 but quantity was 0"), "trying to update", 202),
++    (RuntimeError("PortfolioNegativeValueError: negative"), "portfolionegativevalueerror", 202),
++    (ValueError("an unexpected value"), "unexpected value", 202),
++    # the refusal of a maker-only order, but this order exists
++    (_instant_trigger_error(), "immediately match", 202),
++])
++async def test_the_202_of_a_created_order_never_carries_the_error(
++    harness, monkeypatch, error, trigger, expected_status
++):
++    # Gail sells again, a smaller amount, when a reply contains the text of a PortfolioNegativeValueError.
++    async def _failing_initialize(*_, **__):
++        raise error
++
++    monkeypatch.setattr(
++        trading_model.trading_personal_data.OpenOrderState, "initialize_impl", _failing_initialize
++    )
++    async with _Api() as api:
++        status, reply = await api.create_order(_maker_only_buy(harness.stand_in))
++
++    assert status == expected_status, reply
++    assert reply["exchange_order_id"] == "1001"
++    assert reply.get("detail") == (UNCONFIRMED_DETAIL if expected_status == 202 else None)
++    assert trigger not in json.dumps(reply).lower()
++    assert len(harness.stand_in.sent) == 1
++
++
++async def test_a_created_order_keeps_its_id_when_its_reply_cannot_be_built(harness, monkeypatch):
++    async with _Api() as api:
++        # no reply at all, a reply that breaks, a reply that cannot be sent
++        replies = [
++            lambda *_, **__: None,
++            lambda *_, **__: 1 / 0,
++            lambda order, *_, **__: {"id": order.order_id, "price": object()},
++        ]
++        for count, dump_order in enumerate(replies, start=1):
++            monkeypatch.setattr(trading_model, "_dump_order", dump_order)
++            status, reply = await api.create_order(_maker_only_buy(harness.stand_in))
++            assert status == 202, reply
++            assert reply["exchange_order_id"] == str(1000 + count)
++            assert reply["status"] == "accepted_unconfirmed"
++            assert reply["confirmed"] is False
++            assert reply["detail"] == UNCONFIRMED_DETAIL
++            assert len(harness.stand_in.sent) == count
++
++
++_TOO_SMALL = web_interface_errors.GailOrderBelowExchangeMinimum("too small", {"reason": "below_exchange_minimum"})
++_WOULD_TAKE = web_interface_errors.GailOrderPostOnlyWouldTake("would take", {"reason": "post_only_would_take"})
++
++
++@pytest.mark.parametrize("sent, error, reported", [
++    # nothing was sent: the error as it is (a ValueError is a 400)
++    (False, ValueError("no symbol"), "ValueError"),
++    (False, KeyError("BTC/USDT"), "KeyError"),
++    (False, _TOO_SMALL, "GailOrderBelowExchangeMinimum"),
++    # the request may still be on its way
++    (False, asyncio.TimeoutError(), "GailOrderOutcomeUnknown"),
++    # the exchange may have the order
++    (True, ValueError("could not convert string to float"), "GailOrderOutcomeUnknown"),
++    (True, KeyError("id"), "GailOrderOutcomeUnknown"),
++    (True, RuntimeError("could not serialize"), "GailOrderOutcomeUnknown"),
++    (True, asyncio.TimeoutError(), "GailOrderOutcomeUnknown"),
++    # the two known refusals of the only send
++    (True, _TOO_SMALL, "GailOrderBelowExchangeMinimum"),
++    (True, _WOULD_TAKE, "GailOrderPostOnlyWouldTake"),
++])
++async def test_no_error_after_the_send_becomes_a_refusal(monkeypatch, sent, error, reported):
++    async def _create(_, attempt):
++        attempt.may_have_been_sent = sent
++        raise error
++
++    def _run(coroutine):
++        return asyncio.run(coroutine)
++
++    monkeypatch.setattr(trading_model, "_async_create_order_on_exchange", _create)
++    monkeypatch.setattr(trading_model.interfaces_util, "run_in_bot_main_loop", _run)
++    with pytest.raises(Exception) as raised:
++        await asyncio.to_thread(trading_model.create_order, {})
++
++    assert type(raised.value).__name__ == reported
++    if reported == "GailOrderOutcomeUnknown":
++        assert str(raised.value) == UNKNOWN
++        assert not isinstance(raised.value, ValueError)
++
++
++@pytest.mark.parametrize("exchange_class", [kucoin_exchange.Kucoin, okx_exchange.Okx])
++@pytest.mark.parametrize("choice", [{}, {"allow_creation_retry": False}])
++async def test_exchanges_with_their_own_create_order_hand_the_choice_on(exchange_class, choice):
++    exchange = object.__new__(exchange_class)
++    exchange.exchange_manager = mock.Mock(is_future=False)
++    exchange.connector = mock.Mock()
++    with mock.patch.object(exchanges.RestExchange, "create_order", mock.AsyncMock(return_value={})) as create_order:
++        await _sell(exchange, 0.02, **choice)
++
++    create_order.assert_awaited_once()
++    kwargs = create_order.await_args.kwargs
++    assert {key: kwargs[key] for key in kwargs if key == "allow_creation_retry"} == choice
++
++
++async def _sell(exchange, quantity, **kwargs):
++    # an exchange error that is not a known refusal is logged and gives None
++    return await exchange.create_order(
++        trading_enums.TraderOrderType.SELL_LIMIT, SYMBOL, decimal.Decimal(str(quantity)),
++        price=decimal.Decimal("1100"), side=trading_enums.TradeOrderSide.SELL, **kwargs
++    )
++
++
++def _sends(stand_in):
++    sizes = [float(sent.get("quantity") or sent.get("size")) for sent in stand_in.sent]
++    return {size: sizes.count(size) for size in sorted(set(sizes))}
++
++
++@pytest.mark.parametrize("failing_after, created_after", [(0.05, 0.4), (0.4, 0.05)])
++async def test_two_overlapping_orders_do_not_change_each_other(harness, failing_after, created_after):
++    stand_in = harness.stand_in
++    stand_in.answer_by_size = {
++        0.02: Answer(500, "", taken=True, after=failing_after), 0.03: Answer(taken=True, after=created_after),
++    }
++    failed, created = await asyncio.gather(
++        _sell(harness.exchange, 0.02, allow_creation_retry=False),
++        _sell(harness.exchange, 0.03, allow_creation_retry=False),
++    )
++    assert failed is None
++    assert created[trading_enums.ExchangeConstantsOrderColumns.EXCHANGE_ID.value]
++    assert _sends(stand_in) == {0.02: 1, 0.03: 1}
++
++
++@pytest.mark.parametrize("once_after, others_after", [(0.05, 0.4), (0.4, 0.05)])
++async def test_only_the_order_that_asks_for_it_is_sent_once(harness, once_after, others_after):
++    # Orders of other callers, sent at the same time, keep OctoBot's second try.
++    stand_in = harness.stand_in
++    stand_in.answer_by_size = {
++        0.02: Answer(500, "", after=once_after), 0.03: Answer(500, "", after=others_after),
++    }
++    await asyncio.gather(
++        _sell(harness.exchange, 0.02, allow_creation_retry=False),
++        _sell(harness.exchange, 0.03),
++        return_exceptions=True
++    )
++    assert _sends(stand_in) == {0.02: 1, 0.03: 2}
++
++
++async def test_loading_the_markets_is_still_tried_again(harness):
++    stand_in = harness.stand_in
++    stand_in.markets_requests = 0
++    stand_in.failing_markets_requests = 2
++    stand_in.min_cost = "7"
++    await harness.exchange.connector.load_symbol_markets(reload=True)
++
++    assert stand_in.markets_requests == 3
++    limits = harness.exchange.get_market_status(SYMBOL, with_fixer=False)[
++        trading_enums.ExchangeConstantsMarketStatusColumns.LIMITS.value
++    ]
++    assert limits["cost"]["min"] == 7
+diff --git a/packages/tentacles/Services/Interfaces/web_interface/tests/test_neuralmimicry_gail_order_unconfirmed.py b/packages/tentacles/Services/Interfaces/web_interface/tests/test_neuralmimicry_gail_order_unconfirmed.py
+index 62409c3c0800356895a1b4bfb4746c8bc30ee687..7ba6b20059a9e83cb1d2f9decd675dfd41697dba 100644
+--- a/packages/tentacles/Services/Interfaces/web_interface/tests/test_neuralmimicry_gail_order_unconfirmed.py
++++ b/packages/tentacles/Services/Interfaces/web_interface/tests/test_neuralmimicry_gail_order_unconfirmed.py
+@@ -30,6 +30,7 @@ import octobot_trading.exchange_channel as exchanges_channel
+ import octobot_trading.exchanges as exchanges
+ import octobot_trading.personal_data.orders.states.open_order_state as open_order_state
+ 
++import tentacles.Services.Interfaces.web_interface.constants as web_interface_constants
+ import tentacles.Services.Interfaces.web_interface.models.trading as trading_model
+ import tests.test_utils.config as test_utils_config
+ import tests.test_utils.test_exchanges as test_exchanges
+@@ -151,7 +152,8 @@ def _assert_unconfirmed_reply(result, octobot_order_id=None):
+     assert result["amount"] == float(SOLD_BTC)
+     # no fill price is known: Gail must not record one
+     assert result["price"] is None
+-    assert result["detail"]
++    # a fixed text: the error is in OctoBot's log only, Gail acts on some error texts
++    assert result["detail"] == web_interface_constants.GAIL_ORDER_UNCONFIRMED_DETAIL
+ 
+ 
+ async def test_sell_accepted_then_not_fetched_returns_its_exchange_id(simulated_exchange_manager):
+@@ -171,7 +173,6 @@ async def test_sell_accepted_then_not_fetched_returns_its_exchange_id(simulated_
+         result = await trading_model._async_create_order_on_exchange(_gail_market_order("sell", SELL_USD))
+ 
+     _assert_unconfirmed_reply(result)
+-    assert "403 Forbidden" in result["detail"]
+     create_order_mock.assert_awaited_once()
+     assert create_order_mock.await_args.kwargs["quantity"] == SOLD_BTC
+     # OctoBot did not register it: the next balance refresh shows the sale.
+@@ -192,7 +193,6 @@ async def test_sell_accepted_then_not_parsed_returns_its_exchange_id(simulated_e
+         result = await trading_model._async_create_order_on_exchange(_gail_market_order("sell", SELL_USD))
+ 
+     _assert_unconfirmed_reply(result)
+-    assert "KeyError" in result["detail"]
+     create_order_mock.assert_awaited_once()
+ 
+ 
+@@ -210,7 +210,6 @@ async def test_sell_accepted_then_not_registered_returns_its_exchange_id(simulat
+ 
+     assert result["octobot_order_id"]
+     _assert_unconfirmed_reply(result, octobot_order_id=result["octobot_order_id"])
+-    assert "PortfolioOperationError" in result["detail"]
+     create_order_mock.assert_awaited_once()
+ 
+ 

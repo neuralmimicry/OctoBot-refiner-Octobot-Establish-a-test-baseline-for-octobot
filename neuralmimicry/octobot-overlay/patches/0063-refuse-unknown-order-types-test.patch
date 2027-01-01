@@ -1,0 +1,199 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NeuralMimicry overlay <overlay@neuralmimicry.ai>
+Date: Thu, 31 Dec 2026 13:00:00 +0000
+Subject: [PATCH] test the refusal of order types the order routes cannot create
+
+Tag: tests
+Ansible task: none
+
+Every request form Gail sends stays accepted. Other, missing and contradicting
+types are refused on every route with no order sent, batches as a whole. The
+commands of the web pages are passed on unchanged.
+
+---
+ .../tests/test_neuralmimicry_gail_order_types.py   | 176 +++++++++++++++++++++
+ 1 file changed, 176 insertions(+)
+ create mode 100644 packages/tentacles/Services/Interfaces/web_interface/tests/test_neuralmimicry_gail_order_types.py
+
+diff --git a/packages/tentacles/Services/Interfaces/web_interface/tests/test_neuralmimicry_gail_order_types.py b/packages/tentacles/Services/Interfaces/web_interface/tests/test_neuralmimicry_gail_order_types.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..5b3b7675830f069c7a2763e677120ea4c8bfd988
+--- /dev/null
++++ b/packages/tentacles/Services/Interfaces/web_interface/tests/test_neuralmimicry_gail_order_types.py
+@@ -0,0 +1,176 @@
++#  NeuralMimicry overlay tests: the order routes create market and limit orders
++#  only. A stop sent to them used to be carried out at once as a market order.
++#
++#  This library is free software; you can redistribute it and/or
++#  modify it under the terms of the GNU Lesser General Public
++#  License as published by the Free Software Foundation; either
++#  version 3.0 of the License, or (at your option) any later version.
++import contextlib
++import json
++
++import mock
++import pytest
++
++import octobot.enums
++import octobot_commons.tentacles_management as tentacles_management
++import octobot_services.api as services_api
++import octobot_trading.api as trading_api
++import octobot_trading.modes as trading_modes
++
++import tentacles.Services.Interfaces.web_interface.constants as web_interface_constants
++import tentacles.Services.Interfaces.web_interface.models.trading as trading_model
++import tentacles.Services.Interfaces.web_interface.tests as web_interface_tests
++import tentacles.Services.Interfaces.web_interface.tests.models.distributions.distribution_tester \
++    as distribution_tester
++import tentacles.Services.Interfaces.web_interface.tests.test_neuralmimicry_gail_contract as gail_contract
++import tentacles.Trading.Mode as mode_tentacles
++
++
++pytestmark = pytest.mark.asyncio
++
++NOTHING_SENT = "Nothing was sent to the exchange"
++UNKNOWN_TYPES = ("stop", "stop_loss", "stop_loss_limit", "take_profit", "trailing_stop", "makret", "limt")
++MARKET = {"exchange": "binance", "symbol": "BTC/USDT", "side": "sell"}
++CANONICAL = {**MARKET, "type": "market", "order_type": "market", "amount": 25.0, "amount_usd": 25.0, "price": None}
++LIMIT = {**MARKET, "type": "limit", "order_type": "limit", "quantity": 0.05, "price": 1100.0, "post_only": False}
++# the bodies Gail sends (gail src/trading/octobot.rs: build_order_submission and place_limit_order)
++GAIL_ORDER_FORMS = (
++    ("/api/orders?action=create_order", CANONICAL, "SELL MARKET"),
++    ("/api/orders?action=create_orders", [CANONICAL], "SELL MARKET"),
++    ("/api/orders", {**MARKET, "action": "create_order", "type": "market", "amount": 25.0, "amount_usd": 25.0},
++     "SELL MARKET"),
++    ("/api/orders", CANONICAL, "SELL MARKET"),
++    ("/api/orders?action=create_order", LIMIT, "SELL LIMIT"),
++)
++
++
++def _with_type(body, **types):
++    """The same request with other type fields, as an order or as a batch."""
++    if isinstance(body, list):
++        return [_with_type(order, **types) for order in body]
++    return {**{key: value for key, value in body.items() if key not in ("type", "order_type")}, **types}
++
++
++@contextlib.asynccontextmanager
++async def _gail(monkeypatch):
++    # counts the orders that leave the web interface for the exchange
++    async with gail_contract._gail(monkeypatch) as (gail, exchange_manager):
++        with mock.patch.object(trading_api, "create_order", mock.AsyncMock(wraps=trading_api.create_order)) as sent:
++            yield gail, sent
++
++
++async def _assert_refused(gail, sent, path, body, reason):
++    status, text = await gail.request("POST", path, body)
++    assert status == 400, f"{path} {body}: {status} {text[:300]}"
++    assert reason in text and NOTHING_SENT in text, text
++    assert sent.await_count == 0
++
++
++async def test_every_form_gail_sends_is_accepted(monkeypatch):
++    async with _gail(monkeypatch) as (gail, sent):
++        for count, (path, body, created_type) in enumerate(GAIL_ORDER_FORMS, start=1):
++            created = await gail.json("POST", path, body)
++            created = created[0] if isinstance(created, list) else created
++            assert (created["type"], created["side"]) == (created_type, "sell"), f"{path} {body}"
++            assert sent.await_count == count
++
++
++async def test_one_type_field_in_any_case_is_enough(monkeypatch):
++    async with _gail(monkeypatch) as (gail, sent):
++        for types in ({"type": "market"}, {"order_type": "market"}, {"type": "MARKET", "order_type": " Market "},
++                      {"type": "market", "order_type": None}):
++            created = await gail.json("POST", "/api/orders?action=create_order", _with_type(CANONICAL, **types))
++            assert created["type"] == "SELL MARKET", types
++        for types in ({"type": "Limit"}, {"order_type": "LIMIT"}):
++            created = await gail.json("POST", "/api/orders?action=create_order", _with_type(LIMIT, **types))
++            assert created["type"] == "SELL LIMIT", types
++        assert sent.await_count == 6
++
++
++async def test_other_types_are_refused_on_every_route_before_anything_is_sent(monkeypatch):
++    async with _gail(monkeypatch) as (gail, sent):
++        for path, body, _ in GAIL_ORDER_FORMS:
++            for name in UNKNOWN_TYPES:
++                for types in ({"type": name}, {"order_type": name}, {"type": name, "order_type": name},
++                              {"type": name, "order_type": "market"}, {"type": "market", "order_type": name}):
++                    await _assert_refused(gail, sent, path, _with_type(body, **types), repr(name))
++        assert await gail.json("GET", "/api/orders") == []
++        assert await gail.json("GET", "/api/trades") == []
++
++
++async def test_missing_or_contradicting_types_are_refused(monkeypatch):
++    async with _gail(monkeypatch) as (gail, sent):
++        for path, body, _ in GAIL_ORDER_FORMS:
++            for types in ({}, {"type": None}, {"type": "", "order_type": None}):
++                await _assert_refused(gail, sent, path, _with_type(body, **types), "Order type is required")
++            await _assert_refused(gail, sent, path, _with_type(body, type="limit", order_type="market"), "differ")
++
++
++async def test_a_batch_is_refused_as_a_whole(monkeypatch):
++    async with _gail(monkeypatch) as (gail, sent):
++        path = "/api/orders?action=create_orders"
++        stop = _with_type(CANONICAL, type="stop_loss")
++        for body in ([CANONICAL, stop], [stop, CANONICAL], {"orders": [CANONICAL, LIMIT, stop]}):
++            await _assert_refused(gail, sent, path, body, "'stop_loss'")
++
++
++async def test_the_exchange_is_checked_before_the_type(monkeypatch):
++    # the acceptance test of the deployment sends these two without a type and reads the reasons
++    async with _gail(monkeypatch) as (gail, sent):
++        order = {"symbol": "BTC/USDT", "side": "buy", "amount_usd": 5}
++        for body, reason in (
++            (order, "Order exchange or exchange_id is required"),
++            ({**order, "exchange": "nm-api-invalid-venue"}, "Expected one exchange manager"),
++        ):
++            status, text = await gail.request("POST", "/api/orders?action=create_order", body)
++            assert (status, reason in text) == (400, True), text
++        assert sent.await_count == 0
++
++
++async def _user_commands(*commands):
++    """Status and body of the replies, and what was passed on to the trading modes."""
++    replies = []
++    with mock.patch.object(services_api, "send_user_command", mock.AsyncMock()) as passed_on:
++        async with web_interface_tests.get_web_interface(False, octobot.enums.OctoBotDistribution.DEFAULT) as web:
++            async with distribution_tester._distribution_test_client_session() as session:
++                for command in commands:
++                    url = f"{distribution_tester.LOCAL_HOST_URL}{web.port}/api/user_command"
++                    async with session.post(url, json=command) as response:
++                        replies.append((response.status, await response.text()))
++    return replies, [call.args[1:] for call in passed_on.await_args_list]
++
++
++async def test_a_user_command_never_looks_like_a_created_order():
++    # the last three forms of build_order_submission
++    commands = [
++        {"subject": subject, "action": action, "data": CANONICAL}
++        for subject in ("trading", "gail_trading", "trading_bridge") for action in ("create_order", "create_orders")
++    ]
++    replies, passed_on = await _user_commands(*commands)
++
++    assert [status for status, _ in replies] == [400] * len(commands)
++    for command, (_, text) in zip(commands, replies):
++        assert command["action"] in text and NOTHING_SENT in text
++    assert passed_on == []
++
++
++async def test_the_commands_of_the_web_pages_are_passed_on_unchanged():
++    modes = tentacles_management.get_all_classes_from_parent(trading_modes.AbstractTradingMode)
++    actions = sorted({action for mode in modes for action in mode.get_user_commands()})
++    assert any(mode.__module__.startswith(mode_tentacles.__name__) for mode in modes)
++    assert "create initial orders" in actions
++    assert not set(actions) & set(web_interface_constants.ORDER_CREATION_USER_COMMANDS)
++    commands = [{"subject": "GridTradingMode", "action": action, "data": {"trading pair": "BTC/USDT"}}
++                for action in (*actions, "Create_Order", "any other command")]
++    replies, passed_on = await _user_commands(*commands)
++
++    assert [(status, json.loads(text)) for status, text in replies] == [(200, command) for command in commands]
++    assert passed_on == [(command["subject"], command["action"], command["data"]) for command in commands]
++
++
++async def test_the_type_is_read_before_the_price(monkeypatch):
++    # reading the price can wait for the exchange: a refusal must not
++    async with _gail(monkeypatch) as (gail, sent):
++        with mock.patch.object(trading_model.trading_api, "get_symbol_data", mock.Mock()) as symbol_data:
++            await _assert_refused(gail, sent, "/api/orders", _with_type(CANONICAL, type="stop"), "'stop'")
++            symbol_data.assert_not_called()

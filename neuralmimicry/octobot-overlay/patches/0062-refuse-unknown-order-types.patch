@@ -1,0 +1,146 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NeuralMimicry overlay <overlay@neuralmimicry.ai>
+Date: Thu, 31 Dec 2026 13:00:00 +0000
+Subject: [PATCH] refuse order types the order routes cannot create
+
+Tag: build
+Ansible task: none
+
+The order routes create market and limit orders. Any other type name was read
+as a market order, or as a limit order if it contained the word limit: a stop
+sent to them was carried out at once.
+
+Now only "market" and "limit" are accepted, in upper or lower case. If both
+type fields are given they must agree. Anything else, a missing type included,
+is answered with 400 before anything is sent, and the text says so. A batch is
+checked as a whole before its first order.
+
+The user command route passes commands on and never creates an order, but it
+answered 200 to a request to create one. It now answers 400 to create_order and
+create_orders. All other commands are passed on as before.
+
+---
+ .../Interfaces/web_interface/api/user_commands.py  |  8 +++++
+ .../Services/Interfaces/web_interface/constants.py |  6 ++++
+ .../Interfaces/web_interface/models/trading.py     | 36 +++++++++++++++++++---
+ 3 files changed, 45 insertions(+), 5 deletions(-)
+
+diff --git a/packages/tentacles/Services/Interfaces/web_interface/api/user_commands.py b/packages/tentacles/Services/Interfaces/web_interface/api/user_commands.py
+index a9f8ec17ef5a4fc8d0a5eb24a3fc65d706b925d2..e3b6e1daf13b4499495b0348d27da3f9e79e91c5 100644
+--- a/packages/tentacles/Services/Interfaces/web_interface/api/user_commands.py
++++ b/packages/tentacles/Services/Interfaces/web_interface/api/user_commands.py
+@@ -16,7 +16,9 @@
+ import flask
+ 
+ import octobot_services.api as services_api
++import tentacles.Services.Interfaces.web_interface.constants as web_interface_constants
+ import tentacles.Services.Interfaces.web_interface.login as login
++import tentacles.Services.Interfaces.web_interface.util as util
+ import octobot_services.interfaces.util as interfaces_util
+ 
+ 
+@@ -25,6 +27,12 @@ def register(blueprint):
+     @login.login_required_when_activated
+     def user_command():
+         request_data = flask.request.get_json()
++        if request_data["action"] in web_interface_constants.ORDER_CREATION_USER_COMMANDS:
++            # commands are only passed on: without this the reply would be a 200 although no order exists
++            return util.get_rest_reply(
++                f"{request_data['action']} is not a user command: create orders with /api/orders. "
++                f"Nothing was sent to the exchange", 400
++            )
+         interfaces_util.run_in_bot_main_loop(
+             services_api.send_user_command(
+                 interfaces_util.get_bot_api().get_bot_id(),
+diff --git a/packages/tentacles/Services/Interfaces/web_interface/constants.py b/packages/tentacles/Services/Interfaces/web_interface/constants.py
+index 9c06b3a23d52ca08a9d67e1753ea59b1b9008f7a..f3cd467e3d976a1161cd79ef03219d466aa794a2 100644
+--- a/packages/tentacles/Services/Interfaces/web_interface/constants.py
++++ b/packages/tentacles/Services/Interfaces/web_interface/constants.py
+@@ -20,6 +20,12 @@
+ CURRENCIES_LIST_URL = "https://api.coingecko.com/api/v3/coins/markets?vs_currency=usd&order=market_cap_desc&per_page=250&page="
+ ALL_SYMBOLS_URL = "https://api.coingecko.com/api/v3/coins/list"
+ 
++# order types /api/orders can create: every other type is refused before anything is sent
++GAIL_ORDER_TYPE_MARKET = "market"
++GAIL_ORDER_TYPE_LIMIT = "limit"
++GAIL_ORDER_TYPES = (GAIL_ORDER_TYPE_MARKET, GAIL_ORDER_TYPE_LIMIT)
++# /api/user_command actions that ask for an order: that route only passes commands on, it never creates one
++ORDER_CREATION_USER_COMMANDS = ("create_order", "create_orders")
+ # Gail order API (POST /api/orders?action=create_order) reply literals
+ GAIL_ORDER_REJECTION_BELOW_EXCHANGE_MINIMUM = "below_exchange_minimum"
+ GAIL_ORDER_CHECKED_BY_OCTOBOT = "octobot"
+diff --git a/packages/tentacles/Services/Interfaces/web_interface/models/trading.py b/packages/tentacles/Services/Interfaces/web_interface/models/trading.py
+index 156d60cf34bbef857f9b1e0c0af58ca42e5b3abc..59bffe5702b67aa240fec7fe82a1659a05ce318c 100644
+--- a/packages/tentacles/Services/Interfaces/web_interface/models/trading.py
++++ b/packages/tentacles/Services/Interfaces/web_interface/models/trading.py
+@@ -592,6 +592,29 @@ def _gail_order_below_exchange_minimum(
+     return errors.GailOrderBelowExchangeMinimum(message, reply)
+ 
+ 
++def _gail_order_type(order_description) -> str:
++    """
++    The type of an order to create: "market" or "limit". Raises ValueError (HTTP 400) for anything else: a stop
++    or a misspelled type must never be carried out as another kind of order.
++    """
++    given = {key: order_description.get(key) for key in ("order_type", "type") if order_description.get(key)}
++    supported = " or ".join(web_interface_constants.GAIL_ORDER_TYPES)
++    if not given:
++        raise ValueError(f"Order type is required: {supported}. Nothing was sent to the exchange")
++    names = {key: str(value).strip().lower() for key, value in given.items()}
++    for key, name in names.items():
++        if name not in web_interface_constants.GAIL_ORDER_TYPES:
++            raise ValueError(
++                f"Unknown {key} {name[:50]!r}: only {supported} orders can be created here. "
++                f"Nothing was sent to the exchange"
++            )
++    if len(set(names.values())) > 1:
++        raise ValueError(
++            f"order_type {names['order_type']!r} and type {names['type']!r} differ. Nothing was sent to the exchange"
++        )
++    return next(iter(names.values()))
++
++
+ async def _async_create_order_on_exchange(order_description):
+     if not isinstance(order_description, dict):
+         raise ValueError("Order description must be a JSON object")
+@@ -610,6 +633,8 @@ async def _async_create_order_on_exchange(order_description):
+     if side not in ("buy", "sell"):
+         raise ValueError(f"Unsupported order side: {side or '<missing>'}")
+ 
++    order_type_name = _gail_order_type(order_description)
++
+     symbol_data = trading_api.get_symbol_data(
+         exchange_manager,
+         symbol,
+@@ -634,10 +659,7 @@ async def _async_create_order_on_exchange(order_description):
+             raise ValueError("Order quantity or amount_usd is required")
+         quantity = _positive_gail_order_decimal(notional, "amount_usd") / current_price
+ 
+-    order_type_name = str(
+-        order_description.get("order_type") or order_description.get("type") or "market"
+-    ).lower()
+-    if "limit" in order_type_name:
++    if order_type_name == web_interface_constants.GAIL_ORDER_TYPE_LIMIT:
+         order_type = (
+             trading_enums.TraderOrderType.BUY_LIMIT
+             if side == "buy"
+@@ -651,7 +673,7 @@ async def _async_create_order_on_exchange(order_description):
+         )
+ 
+     post_only = _gail_order_post_only(order_description)
+-    if post_only and "limit" not in order_type_name:
++    if post_only and order_type_name != web_interface_constants.GAIL_ORDER_TYPE_LIMIT:
+         raise ValueError("post_only is only valid for limit orders")
+     requested_price = order_description.get("price")
+     if post_only and requested_price is None:
+@@ -768,6 +790,10 @@ def create_orders(order_descriptions):
+         order_descriptions = order_descriptions.get("orders", [order_descriptions])
+     if not isinstance(order_descriptions, list) or not order_descriptions:
+         raise ValueError("Orders payload must be a non-empty array or object")
++    for order_description in order_descriptions:
++        # refuse the whole batch before its first order is sent
++        if isinstance(order_description, dict):
++            _gail_order_type(order_description)
+     created_orders = []
+     for order_description in order_descriptions:
+         try:

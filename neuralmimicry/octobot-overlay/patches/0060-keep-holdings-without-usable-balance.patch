@@ -1,0 +1,168 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NeuralMimicry overlay <overlay@neuralmimicry.ai>
+Date: Thu, 31 Dec 2026 12:00:00 +0000
+Subject: [PATCH] keep the known holdings when an exchange sends no usable balance
+
+Tag: build
+Ansible task: none
+
+An exchange sometimes answers a balance request with status 200 and something
+that is no balance: a maintenance page or an empty text. The exchange library
+reads that as a balance without any asset. The portfolio was then replaced by
+an empty one, no error was logged and the portfolio refresh reported success.
+
+When a balance comes back without any asset although the account had holdings,
+the exchange is now asked once more for the raw answer. Binance and Bitget
+confirm an empty account in a recognisable way: that is accepted, so an account
+that was really emptied is read correctly. Anything else keeps the last known
+portfolio, logs an error and lets the refresh fail. The regular update asks
+again after a short delay, as after any failed request.
+
+Other exchanges behave as before.
+
+---
+ .../Trading/Exchange/binance/binance_exchange.py   | 10 ++++++++
+ .../Trading/Exchange/bitget/bitget_exchange.py     | 15 +++++++++++
+ .../exchanges/types/rest_exchange.py               |  8 ++++++
+ .../personal_data/portfolios/channel/balance.py    | 30 +++++++++++++++++++++-
+ .../portfolios/channel/balance_updater.py          |  2 +-
+ 5 files changed, 63 insertions(+), 2 deletions(-)
+
+diff --git a/packages/tentacles/Trading/Exchange/binance/binance_exchange.py b/packages/tentacles/Trading/Exchange/binance/binance_exchange.py
+index 1173086f25972b4ef57ca19e37c4b8d6e21f8288..ceac901198ecd050491a19f807dcb67d81f53159 100644
+--- a/packages/tentacles/Trading/Exchange/binance/binance_exchange.py
++++ b/packages/tentacles/Trading/Exchange/binance/binance_exchange.py
+@@ -143,6 +143,16 @@ class Binance(exchanges.RestExchange):
+             return balance[0]
+         return await super().get_balance(**kwargs)
+ 
++    async def is_account_empty(self) -> bool:
++        if self.exchange_manager.is_future:
++            return await super().is_account_empty()
++        with self.connector.error_describer(True):
++            answer = await self.connector.client.private_get_account()
++        balances = answer.get("balances") if isinstance(answer, dict) else None
++        return isinstance(balances, list) and not any(
++            decimal.Decimal(str(asset[amount])) for asset in balances for amount in ("free", "locked")
++        )
++
+     async def set_symbol_partial_take_profit_stop_loss(self, symbol: str, inverse: bool,
+                                                        tp_sl_mode: trading_enums.TakeProfitStopLossMode):
+         """
+diff --git a/packages/tentacles/Trading/Exchange/bitget/bitget_exchange.py b/packages/tentacles/Trading/Exchange/bitget/bitget_exchange.py
+index 17c28a8f6afad461339cbba4221bf80f6f37bb94..40af0e5c0cb11cbc7cef9098036c13b08352384e 100644
+--- a/packages/tentacles/Trading/Exchange/bitget/bitget_exchange.py
++++ b/packages/tentacles/Trading/Exchange/bitget/bitget_exchange.py
+@@ -13,6 +13,8 @@
+ #
+ #  You should have received a copy of the GNU Lesser General Public
+ #  License along with this library.
++import decimal
++
+ import octobot_trading.exchanges as exchanges
+ import octobot_trading.exchanges.connectors.ccxt.constants as ccxt_constants
+ import octobot_trading.enums as trading_enums
+@@ -23,3 +25,16 @@ class Bitget(exchanges.RestExchange):
+     @classmethod
+     def get_name(cls):
+         return 'bitget'
++
++    async def is_account_empty(self) -> bool:
++        if self.exchange_manager.is_future:
++            return await super().is_account_empty()
++        # bitget lists held assets only: the list of an empty account is empty as well, but it comes with the success code
++        with self.connector.error_describer(True):
++            answer = await self.connector.client.private_spot_get_v2_spot_account_assets()
++        if not isinstance(answer, dict) or answer.get("code") != "00000" or not isinstance(answer.get("data"), list):
++            return False
++        return not any(
++            decimal.Decimal(str(asset.get(amount) or 0))
++            for asset in answer["data"] for amount in ("available", "frozen", "locked")
++        )
+diff --git a/packages/trading/octobot_trading/exchanges/types/rest_exchange.py b/packages/trading/octobot_trading/exchanges/types/rest_exchange.py
+index 5aa65521b6d97a80ea7292f22d593b57376522a9..9afbc9b9b08afc3a16328d02f5691021236b8a93 100644
+--- a/packages/trading/octobot_trading/exchanges/types/rest_exchange.py
++++ b/packages/trading/octobot_trading/exchanges/types/rest_exchange.py
+@@ -688,6 +688,14 @@ class RestExchange(abstract_exchange.AbstractExchange):
+     async def get_balance(self, **kwargs: dict):
+         return await self.connector.get_balance(**kwargs)
+ 
++    async def is_account_empty(self) -> bool:
++        """
++        Called when a balance came back without any asset although the account had holdings before.
++        Override it for exchanges whose raw answer tells an empty account from an answer that is no balance.
++        :return: True when the account is empty (default: the balance is trusted), False when that is not proven
++        """
++        return True
++
+     async def get_user_balance(self, user_id: str, **kwargs: dict):
+         return await self.connector.get_user_balance(user_id=user_id, **kwargs)
+ 
+diff --git a/packages/trading/octobot_trading/personal_data/portfolios/channel/balance.py b/packages/trading/octobot_trading/personal_data/portfolios/channel/balance.py
+index cc40263600ebe60ac224d3a820be618fb3630674..6e401d2d1d6d99119f7483ba195b95a35500fc08 100644
+--- a/packages/trading/octobot_trading/personal_data/portfolios/channel/balance.py
++++ b/packages/trading/octobot_trading/personal_data/portfolios/channel/balance.py
+@@ -23,6 +23,7 @@ import asyncio
+ import octobot_trading.exchanges as exchanges
+ import octobot_trading.exchange_channel as exchanges_channel
+ import octobot_trading.constants as constants
++import octobot_trading.errors as errors
+ import octobot_trading.personal_data.portfolios.portfolio_util as portfolio_util
+ 
+ 
+@@ -64,6 +65,33 @@ class BalanceProducer(exchanges_channel.ExchangeChannelProducer):
+                               f"will automatically be performed")
+         return False
+ 
++    async def _read_exchange_balance(self) -> dict:
++        """
++        Read the balance from the exchange. Exchanges sometimes answer with status 200 and something that is
++        no balance (a maintenance page, an empty text), which is parsed as a balance without any asset.
++        Such an answer must not replace the known holdings.
++        :return: the balance, empty only when the account is empty
++        """
++        exchange_manager = self.channel.exchange_manager
++        balance = await exchange_manager.exchange.get_balance()
++        if not self._has_holdings() or portfolio_util.filter_empty_values(balance):
++            return balance
++        if await exchange_manager.exchange.is_account_empty():
++            self.logger.info(f"The {exchange_manager.exchange_name} account is empty now, confirmed by the exchange")
++            return balance
++        message = (
++            f"{exchange_manager.exchange_name} sent no usable balance: the answer has no asset although this account "
++            f"has holdings, and the exchange did not confirm an empty account. Keeping the last known portfolio"
++        )
++        self.logger.error(message)
++        raise errors.FailedRequest(message)
++
++    def _has_holdings(self) -> bool:
++        portfolio = self.channel.exchange_manager.exchange_personal_data.portfolio_manager.portfolio
++        return portfolio is not None and any(
++            asset.total > constants.ZERO for asset in portfolio.portfolio.values()
++        )
++
+     async def _update_portfolio_from_exchange(self, should_notify=False) -> bool:
+         """
+         Update portfolio from exchange
+@@ -71,7 +99,7 @@ class BalanceProducer(exchanges_channel.ExchangeChannelProducer):
+         :return: True if the portfolio was updated
+         """
+         # todo subportfolio update this when subportfolio is implemented
+-        balance = await self.channel.exchange_manager.exchange.get_balance()
++        balance = await self._read_exchange_balance()
+         non_empty_balance = portfolio_util.filter_empty_values(balance)
+         self.logger.info(
+             "Refreshed portfolio, new balance: %s",
+diff --git a/packages/trading/octobot_trading/personal_data/portfolios/channel/balance_updater.py b/packages/trading/octobot_trading/personal_data/portfolios/channel/balance_updater.py
+index 2c0968bf72fcd500225082756442e0af2f38d5ab..72f88f3f42844d5c25525061f7a30394163d8810 100644
+--- a/packages/trading/octobot_trading/personal_data/portfolios/channel/balance_updater.py
++++ b/packages/trading/octobot_trading/personal_data/portfolios/channel/balance_updater.py
+@@ -120,7 +120,7 @@ class BalanceUpdater(portfolios_channel.BalanceProducer):
+         """
+         Fetch portfolio from exchange
+         """
+-        return await self.channel.exchange_manager.exchange.get_balance()
++        return await self._read_exchange_balance()
+ 
+     async def stop(self) -> None:
+         """

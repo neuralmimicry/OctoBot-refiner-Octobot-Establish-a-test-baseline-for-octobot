@@ -1,0 +1,244 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NeuralMimicry overlay <overlay@neuralmimicry.ai>
+Date: Thu, 31 Dec 2026 12:00:00 +0000
+Subject: [PATCH] test the handling of balances without assets
+
+Tag: tests
+Ansible task: none
+
+Covers the refresh and the regular update, an account that was really emptied,
+the last sale, and the raw answers of binance and bitget parsed by the real
+exchange clients with only the network replaced.
+
+---
+ .../tests/test_neuralmimicry_empty_balance.py      | 104 ++++++++++++++++++++
+ .../channel/test_balance_without_assets.py         | 109 +++++++++++++++++++++
+ 2 files changed, 213 insertions(+)
+ create mode 100644 packages/tentacles/Services/Interfaces/web_interface/tests/test_neuralmimicry_empty_balance.py
+ create mode 100644 packages/trading/tests/personal_data/portfolios/channel/test_balance_without_assets.py
+
+diff --git a/packages/tentacles/Services/Interfaces/web_interface/tests/test_neuralmimicry_empty_balance.py b/packages/tentacles/Services/Interfaces/web_interface/tests/test_neuralmimicry_empty_balance.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..2d38438b0f61b10f946108cbb3fb8a1a95e6747d
+--- /dev/null
++++ b/packages/tentacles/Services/Interfaces/web_interface/tests/test_neuralmimicry_empty_balance.py
+@@ -0,0 +1,104 @@
++#  NeuralMimicry overlay test: which raw answers of binance and bitget prove that
++#  the account is empty. The real ccxt clients parse them, only the network is
++#  replaced. (Tests below tentacles/Trading/Exchange are not run by the CI.)
++import contextlib
++import types
++import unittest.mock as mock
++
++import ccxt.async_support as ccxt
++import pytest
++
++import octobot_trading.personal_data.portfolios.portfolio_util as portfolio_util
++import tentacles.Trading.Exchange.binance.binance_exchange as binance_exchange
++import tentacles.Trading.Exchange.bitget.bitget_exchange as bitget_exchange
++
++
++pytestmark = pytest.mark.asyncio
++
++PAGE = "<html><head><title>Just a moment</title></head><body>checking the connection</body></html>"
++
++
++def _binance(*balances):
++    return {"accountType": "SPOT", "updateTime": 1, "balances": [
++        {"asset": asset, "free": free, "locked": locked} for asset, free, locked in balances
++    ]}
++
++
++def _bitget(*assets, code="00000"):
++    return {"code": code, "msg": "success", "requestTime": 1, "data": [
++        {"coin": coin, "available": available, "frozen": frozen, "locked": "0", "limitAvailable": "0", "uTime": "1"}
++        for coin, available, frozen in assets
++    ]}
++
++
++@contextlib.asynccontextmanager
++async def _exchange(name, answers):
++    exchange_class, client_class = {
++        "binance": (binance_exchange.Binance, ccxt.ob_binance),
++        "bitget": (bitget_exchange.Bitget, ccxt.ob_bitget),
++    }[name]
++    client = client_class({"apiKey": "key", "secret": "secret", "password": "password", "enableRateLimit": False})
++    client.set_markets({})
++    client.options["uta"] = False  # classic account, else ccxt asks bitget for the kind of account first
++    client.fetch = mock.AsyncMock(side_effect=answers)
++    exchange = types.SimpleNamespace(
++        exchange_manager=types.SimpleNamespace(is_future=False),
++        connector=types.SimpleNamespace(client=client, error_describer=lambda _: contextlib.nullcontext()),
++    )
++    try:
++        yield client, lambda: exchange_class.is_account_empty(exchange)
++    finally:
++        await client.close()
++
++
++@pytest.mark.parametrize("name", ("binance", "bitget"))
++@pytest.mark.parametrize("answer", (PAGE, {}, "", [], None))
++async def test_an_answer_that_is_no_balance_does_not_prove_an_empty_account(name, answer):
++    async with _exchange(name, [answer]) as (_, is_account_empty):
++        assert await is_account_empty() is False
++
++
++@pytest.mark.parametrize("name", ("binance", "bitget"))
++@pytest.mark.parametrize("answer", (PAGE, {}))
++async def test_ccxt_reads_such_an_answer_as_a_balance_without_assets(name, answer):
++    # the reason for the check: no error is raised
++    async with _exchange(name, [answer]) as (client, _):
++        balance = await client.fetch_balance()
++    assert balance["total"] == {}
++
++
++@pytest.mark.parametrize("name, answer", (
++    ("binance", _binance()),
++    ("binance", _binance(("BTC", "0.00000000", "0.00000000"), ("USDT", "0.00000000", "0.00000000"))),
++    ("bitget", _bitget()),
++    ("bitget", _bitget(("BTC", "0", "0"), ("USDT", "0.00000000", "0"))),
++))
++async def test_a_complete_answer_without_holdings_proves_an_empty_account(name, answer):
++    async with _exchange(name, [answer]) as (_, is_account_empty):
++        assert await is_account_empty() is True
++
++
++@pytest.mark.parametrize("name, answer", (
++    ("binance", _binance(("BTC", "0.00000000", "0.10000000"), ("USDT", "0.00000000", "0.00000000"))),
++    ("binance", _binance(("BTC", "0.10000000", "0.00000000"))),
++    ("bitget", _bitget(("BTC", "0", "0.1"))),
++    ("bitget", _bitget(("BTC", "0.1", "0"))),
++    ("bitget", _bitget(code="40018")),
++))
++async def test_holdings_or_an_error_code_do_not_prove_an_empty_account(name, answer):
++    # the first answer was wrong and this one shows holdings, also those locked in orders
++    async with _exchange(name, [answer]) as (_, is_account_empty):
++        try:
++            assert await is_account_empty() is False
++        except ccxt.BaseError:
++            assert answer.get("code") == "40018"
++
++
++@pytest.mark.parametrize("name, answer", (
++    ("binance", _binance(("BTC", "0.5", "0"), ("USDT", "0", "0"))),
++    ("bitget", _bitget(("BTC", "0.5", "0"))),
++))
++async def test_a_usual_balance_is_read_as_before(name, answer):
++    async with _exchange(name, [answer]) as (client, _):
++        balance = await client.fetch_balance()
++    assert portfolio_util.filter_empty_values({"BTC": balance["BTC"]})
+diff --git a/packages/trading/tests/personal_data/portfolios/channel/test_balance_without_assets.py b/packages/trading/tests/personal_data/portfolios/channel/test_balance_without_assets.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..624f2736e4d5a44c4d7d75dbae7c9021f36afe70
+--- /dev/null
++++ b/packages/trading/tests/personal_data/portfolios/channel/test_balance_without_assets.py
+@@ -0,0 +1,109 @@
++#  NeuralMimicry overlay test: an answer that is no balance must not replace the
++#  known holdings, and an account that is really empty must still be accepted.
++import decimal
++import types
++import unittest.mock as mock
++
++import pytest
++
++import octobot_trading.errors as errors
++import octobot_trading.exchanges.types.rest_exchange as rest_exchange
++import octobot_trading.personal_data.portfolios.channel.balance as balance_module
++import octobot_trading.personal_data.portfolios.channel.balance_updater as balance_updater_module
++
++
++pytestmark = pytest.mark.asyncio
++
++
++def _amounts(total):
++    return {"free": decimal.Decimal(total), "total": decimal.Decimal(total)}
++
++
++def _channel(held, answered, is_account_empty):
++    """held: total by asset in the known portfolio, answered: the balance that was read"""
++    portfolio = types.SimpleNamespace(
++        portfolio={name: types.SimpleNamespace(total=decimal.Decimal(total)) for name, total in held.items()}
++    )
++    exchange_manager = mock.MagicMock(
++        exchange_name="binance", id="id", is_simulated=False, is_backtesting=False,
++        exchange=types.SimpleNamespace(
++            get_balance=mock.AsyncMock(return_value=answered),
++            is_account_empty=mock.AsyncMock(return_value=is_account_empty),
++        ),
++    )
++    exchange_manager.exchange_personal_data.portfolio_manager.portfolio = portfolio
++    exchange_manager.exchange_personal_data.handle_portfolio_update = mock.AsyncMock(return_value=True)
++    return types.SimpleNamespace(exchange_manager=exchange_manager, get_filtered_consumers=lambda: [])
++
++
++def _producer(channel, producer_class=balance_module.BalanceProducer):
++    producer = producer_class(channel)
++    producer.logger = mock.MagicMock()
++    return producer
++
++
++HELD = {"BTC": "0.5", "USDT": "100"}
++
++
++@pytest.mark.parametrize("answered", ({}, {"BTC": _amounts("0"), "USDT": _amounts("0")}))
++async def test_refresh_fails_and_keeps_the_holdings_when_the_answer_is_no_balance(answered):
++    channel = _channel(HELD, answered, is_account_empty=False)
++    producer = _producer(channel)
++
++    with pytest.raises(errors.FailedRequest, match="no usable balance"):
++        await producer.refresh_real_trader_portfolio(True)
++
++    channel.exchange_manager.exchange_personal_data.handle_portfolio_update.assert_not_awaited()
++    producer.logger.error.assert_called_once()
++
++
++@pytest.mark.parametrize("answered", ({}, {"BTC": _amounts("0"), "USDT": _amounts("0")}))
++async def test_refresh_accepts_an_account_that_is_really_empty(answered):
++    # everything was sold and withdrawn: this is no failure
++    channel = _channel(HELD, answered, is_account_empty=True)
++    producer = _producer(channel)
++
++    assert await producer.refresh_real_trader_portfolio(True) is True
++
++    update = channel.exchange_manager.exchange_personal_data.handle_portfolio_update
++    update.assert_awaited_once()
++    assert update.await_args.kwargs["balance"] == {}
++    producer.logger.error.assert_not_called()
++
++
++async def test_refresh_accepts_the_last_sale():
++    # the last coin was sold: only the quote asset is left, the exchange is not asked again
++    channel = _channel({"BTC": "0.5"}, {"BTC": _amounts("0"), "USDT": _amounts("45000")}, is_account_empty=False)
++
++    assert await _producer(channel).refresh_real_trader_portfolio(True) is True
++
++    channel.exchange_manager.exchange.is_account_empty.assert_not_awaited()
++    update = channel.exchange_manager.exchange_personal_data.handle_portfolio_update
++    assert set(update.await_args.kwargs["balance"]) == {"USDT"}
++
++
++@pytest.mark.parametrize("held", ({}, {"BTC": "0"}))
++async def test_an_account_without_holdings_before_is_read_as_today(held):
++    channel = _channel(held, {}, is_account_empty=False)
++
++    assert await _producer(channel).refresh_real_trader_portfolio(True) is True
++
++    channel.exchange_manager.exchange.is_account_empty.assert_not_awaited()
++
++
++async def test_the_regular_update_keeps_the_holdings_and_asks_again_soon():
++    channel = _channel(HELD, {}, is_account_empty=False)
++    updater = _producer(channel, balance_updater_module.BalanceUpdater)
++    updater.push = mock.AsyncMock()
++    updater.set_expected_portfolio_update = mock.AsyncMock()
++
++    with mock.patch.object(balance_updater_module.asyncio, "sleep", mock.AsyncMock()):
++        await updater._fetch_and_push_portfolio()
++
++    updater.push.assert_not_awaited()
++    updater.set_expected_portfolio_update.assert_awaited_once_with(True)
++    updater.logger.error.assert_called_once()
++
++
++async def test_other_exchanges_are_trusted_as_before():
++    assert await rest_exchange.RestExchange.is_account_empty(mock.MagicMock()) is True
