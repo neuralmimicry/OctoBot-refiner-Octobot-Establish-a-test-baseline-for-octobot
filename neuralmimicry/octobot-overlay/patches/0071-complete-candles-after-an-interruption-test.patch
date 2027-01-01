@@ -1,0 +1,1096 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NeuralMimicry overlay <overlay@neuralmimicry.ai>
+Date: Fri, 01 Jan 2027 12:00:00 +0000
+Subject: [PATCH] test that feeds stay alive and candles are complete after an interruption
+
+Tag: tests
+Ansible task: none
+
+Interruptions within a candle, over an hour, over midnight, twice in a candle
+and over several candles; requests that fail, answer nothing or take long; the
+errors that end a feed; the ping interval; the limits of messages. Closings while
+feeds wait or ask again, stops, requests that are always cancelled. Feeds that
+are cancelled, wait on a connection that is gone or was never made, or lost their subscription; pairs
+without trades; errors of the check itself; its limit of requests.
+
+---
+ .../exchange_data/ohlcv/test_candles_manager.py    |   36 +
+ .../test_ccxt_websocket_connector_interruptions.py | 1025 ++++++++++++++++++++
+ 2 files changed, 1061 insertions(+)
+ create mode 100644 packages/trading/tests/exchanges/connectors/ccxt/test_ccxt_websocket_connector_interruptions.py
+
+diff --git a/packages/trading/tests/exchange_data/ohlcv/test_candles_manager.py b/packages/trading/tests/exchange_data/ohlcv/test_candles_manager.py
+index 1a8adabeffcf110bf048a682ec84a498d7922041..e6595626d7237a58c9589887cd644c307be7060e 100644
+--- a/packages/trading/tests/exchange_data/ohlcv/test_candles_manager.py
++++ b/packages/trading/tests/exchange_data/ohlcv/test_candles_manager.py
+@@ -167,3 +167,39 @@ def _gen_candles(size) -> list:
+ 
+ def _get_candle(seed):
+     return [int(seed), seed * 10, seed * 100, seed * 1000, seed * 10000, seed * 100000]
++
++
++def test_merge_candles():
++    candles_manager = CandlesManager()
++
++    def candle(open_time, value):
++        return [open_time, value, value, value, value, value]
++
++    def content():
++        return [
++            (open_time, close, volume)
++            for open_time, close, volume in zip(
++                candles_manager.get_symbol_time_candles(),
++                candles_manager.get_symbol_close_candles(),
++                candles_manager.get_symbol_volume_candles(),
++            )
++        ]
++
++    # empty manager
++    candles_manager.merge_candles([candle(20, 2), candle(10, 1)])
++    assert content() == [(10, 1, 1), (20, 2, 2)]
++    # replaces, inserts and adds
++    candles_manager.add_new_candle(candle(50, 5))
++    candles_manager.merge_candles([candle(20, 22), candle(30, 3), candle(40, 4)])
++    assert content() == [(10, 1, 1), (20, 22, 22), (30, 3, 3), (40, 4, 4), (50, 5, 5)]
++    candles_manager.add_new_candle(candle(60, 6))
++    assert content()[-1] == (60, 6, 6)
++    assert candles_manager.get_symbol_candles_count() == 6
++
++    # full manager: the newest candles are kept
++    count = candles_manager.max_candles_count
++    candles_manager.replace_all_candles([candle(index * 10, index) for index in range(1, count + 11)])
++    before = content()
++    assert len(before) == count and before[-1][0] == (count + 10) * 10
++    candles_manager.merge_candles([candle((count + 9) * 10, 7)])
++    assert content() == before[:-2] + [((count + 9) * 10, 7, 7), before[-1]]
+diff --git a/packages/trading/tests/exchanges/connectors/ccxt/test_ccxt_websocket_connector_interruptions.py b/packages/trading/tests/exchanges/connectors/ccxt/test_ccxt_websocket_connector_interruptions.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..220a2b76d79a08a7cab730ac4943df726590b7ef
+--- /dev/null
++++ b/packages/trading/tests/exchanges/connectors/ccxt/test_ccxt_websocket_connector_interruptions.py
+@@ -0,0 +1,1025 @@
++#  Drakkar-Software OctoBot-Trading
++#  Copyright (c) Drakkar-Software, All rights reserved.
++#
++#  This library is free software; you can redistribute it and/or
++#  modify it under the terms of the GNU Lesser General Public
++#  License as published by the Free Software Foundation; either
++#  version 3.0 of the License, or (at your option) any later version.
++#
++#  This library is distributed in the hope that it will be useful,
++#  but WITHOUT ANY WARRANTY; without even the implied warranty of
++#  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++#  Lesser General Public License for more details.
++#
++#  You should have received a copy of the GNU Lesser General Public
++#  License along with this library.
++"""
++What happens to candles when the websocket gets interrupted. An exchange that knows the real candles stands in for the
++websocket (which misses what happens during an interruption) and for the rest api.
++"""
++import asyncio
++import contextlib
++import time
++
++import ccxt
++import ccxt.pro
++import mock
++import pytest
++import pytest_asyncio
++from ccxt.async_support.base import throttler
++from ccxt.async_support.base.ws.client import Client
++
++import octobot_commons.enums as commons_enums
++import octobot_trading.constants as trading_constants
++import octobot_trading.exchange_data as exchange_data
++import octobot_trading.exchanges as exchanges
++import octobot_trading.exchanges.connectors.ccxt.ccxt_client_util as ccxt_client_util
++import octobot_trading.exchanges.connectors.ccxt.ccxt_websocket_connector as ccxt_websocket_connector
++from octobot_trading.enums import WebsocketFeeds as Feeds
++
++pytestmark = pytest.mark.asyncio
++
++SYMBOL = "BTC/USDT"
++HOUR = 3600
++MIDNIGHT = 1798761600  # 2027-01-01 00:00 UTC
++SECONDS = {"1h": HOUR, "4h": 4 * HOUR, "1d": 24 * HOUR}
++TIME, CLOSE, VOLUME = (
++    commons_enums.PriceIndexes.IND_PRICE_TIME.value,
++    commons_enums.PriceIndexes.IND_PRICE_CLOSE.value,
++    commons_enums.PriceIndexes.IND_PRICE_VOL.value,
++)
++
++
++def candle_at(time_frame, now):
++    """
++    The candle as it is at the given time: price follows the time, one unit is traded every second
++    """
++    open_time = now - now % SECONDS[time_frame]
++    traded = now - open_time
++    return [open_time, float(open_time), float(now), float(open_time), float(now), float(traded)]
++
++
++def closed_candle(time_frame, open_time):
++    length = SECONDS[time_frame]
++    return [open_time, float(open_time), float(open_time + length), float(open_time), float(open_time + length), float(length)]
++
++
++class RestExchange:
++    def __init__(self):
++        self.now = 0
++        self.requests = []
++        self.error = None
++        self.gate = asyncio.Event()
++        self.gate.set()
++
++    async def get_symbol_prices(self, symbol, time_frame, limit=None, **_):
++        self.requests.append((symbol, time_frame.value, limit))
++        now = self.now
++        await self.gate.wait()
++        if self.error is not None:
++            raise self.error
++        seconds = SECONDS[time_frame.value]
++        open_time = now - now % seconds
++        return [
++            closed_candle(time_frame.value, open_time - index * seconds) for index in range(limit - 1, 0, -1)
++        ] + [candle_at(time_frame.value, now)]
++
++
++class Connector(exchanges.CCXTWebsocketConnector):
++    """
++    pushes to candles managers instead of channels
++    """
++    EXCHANGE_FEEDS = {Feeds.CANDLE: True}
++
++    @classmethod
++    def get_name(cls):
++        return "binance"
++
++    async def push_to_channel(self, channel_name, *args, **kwargs):
++        if channel_name == trading_constants.OHLCV_CHANNEL:
++            time_frame, symbol, candle = args
++            self.closed.append((time_frame.value, candle[TIME]))
++            self.bot_mainloop.call_soon_threadsafe(self.stored(time_frame.value).add_new_candle, candle)
++        elif channel_name == trading_constants.KLINE_CHANNEL:
++            time_frame, symbol, kline = args
++            self.running[time_frame.value] = kline
++
++    def stored(self, time_frame):
++        return self.exchange_manager.get_symbol_data(SYMBOL).symbol_candles[commons_enums.TimeFrames(time_frame)]
++
++    async def receive(self, time_frame, now):
++        self.exchange_manager.exchange.now = now
++        candle = candle_at(time_frame, now)
++        await self.candle([[candle[TIME] * 1000] + candle[1:]], symbol=SYMBOL, timeframe=time_frame)
++        await asyncio.sleep(0)
++
++    def interrupt(self, *time_frames):
++        for time_frame in time_frames:
++            self._register_interrupted_candle(Feeds.CANDLE, {"symbol": SYMBOL, "timeframe": time_frame})
++
++    async def refilled(self):
++        await asyncio.gather(*self._refill_tasks.values())
++        await asyncio.sleep(0)
++
++    def check(self, time_frame, first, last):
++        """
++        every closed candle is there once, in the right order, with its full values, and was pushed once
++        """
++        expected = [closed_candle(time_frame, t) for t in range(first, last + 1, SECONDS[time_frame])]
++        prices = self.stored(time_frame).get_symbol_prices()
++        assert [
++            list(candle) for candle in zip(*(prices[index.value] for index in commons_enums.PriceIndexes))
++        ] == expected
++        pushed = [candle_time for pushed_time_frame, candle_time in self.closed if pushed_time_frame == time_frame]
++        assert pushed == sorted(set(pushed))
++
++
++@pytest_asyncio.fixture
++async def connector():
++    symbol_data = mock.Mock(symbol_candles={})
++    for time_frame in SECONDS:
++        manager = exchange_data.CandlesManager()
++        await manager.initialize()
++        symbol_data.symbol_candles[commons_enums.TimeFrames(time_frame)] = manager
++    exchange_manager = mock.Mock(
++        id="id", exchange=RestExchange(), get_symbol_data=mock.Mock(return_value=symbol_data)
++    )
++    exchange_manager.exchange.get_exchange_current_time = lambda: exchange_manager.exchange.now
++    with mock.patch.object(exchanges.CCXTWebsocketConnector, "_create_client", mock.Mock()), \
++         mock.patch.object(ccxt_client_util, "get_ccxt_client_login_options", mock.Mock(return_value={})):
++        created = Connector({}, exchange_manager)
++    created.closed = []
++    created.running = {}
++    created.min_timeframe = commons_enums.TimeFrames.ONE_HOUR
++    return created
++
++
++async def test_without_interruption(connector):
++    for now in range(MIDNIGHT + 10, MIDNIGHT + 3 * HOUR, 600):
++        await connector.receive("1h", now)
++        # the stream gives a last update when a candle closes
++        if now % HOUR > HOUR - 600:
++            await connector.candle([[t * 1000 if i == 0 else t for i, t in enumerate(
++                closed_candle("1h", now - now % HOUR))]], symbol=SYMBOL, timeframe="1h")
++    assert connector.exchange_manager.exchange.requests == []
++    connector.check("1h", MIDNIGHT, MIDNIGHT + HOUR)
++
++
++async def test_interrupted_within_a_candle(connector):
++    await connector.receive("1h", MIDNIGHT + 600)
++    connector.interrupt("1h")
++    await connector.receive("1h", MIDNIGHT + 1200)
++    assert connector._interrupted_candles == {}
++    assert connector.exchange_manager.exchange.requests == []
++    assert connector.running["1h"][CLOSE] == MIDNIGHT + 1200
++    assert connector.closed == []
++
++
++async def test_interrupted_over_a_candle_change(connector):
++    await connector.receive("1h", MIDNIGHT + HOUR - 120)
++    connector.interrupt("1h")
++    await connector.receive("1h", MIDNIGHT + HOUR + 300)
++    await connector.refilled()
++    assert connector.exchange_manager.exchange.requests == [(SYMBOL, "1h", 2)]
++    connector.check("1h", MIDNIGHT, MIDNIGHT)
++    # nothing more to fetch
++    await connector.candle([[t * 1000 if i == 0 else t for i, t in enumerate(
++        closed_candle("1h", MIDNIGHT + HOUR))]], symbol=SYMBOL, timeframe="1h")
++    await connector.receive("1h", MIDNIGHT + 2 * HOUR + 1)
++    await connector.refilled()
++    assert len(connector.exchange_manager.exchange.requests) == 1
++    connector.check("1h", MIDNIGHT, MIDNIGHT + HOUR)
++
++
++async def test_interrupted_over_midnight(connector):
++    for time_frame in SECONDS:
++        await connector.receive(time_frame, MIDNIGHT - 90)
++    connector.interrupt(*SECONDS)
++    for time_frame in SECONDS:
++        await connector.receive(time_frame, MIDNIGHT + 200)
++    await connector.refilled()
++    assert sorted(connector.exchange_manager.exchange.requests) == [
++        (SYMBOL, "1d", 2), (SYMBOL, "1h", 2), (SYMBOL, "4h", 2)
++    ]
++    for time_frame, seconds in SECONDS.items():
++        connector.check(time_frame, MIDNIGHT - seconds, MIDNIGHT - seconds)
++
++
++async def test_interrupted_twice_within_a_candle(connector):
++    await connector.receive("1h", MIDNIGHT + 600)
++    connector.interrupt("1h")
++    await connector.receive("1h", MIDNIGHT + 1000)
++    connector.interrupt("1h")
++    await connector.receive("1h", MIDNIGHT + HOUR + 20)
++    await connector.refilled()
++    assert connector.exchange_manager.exchange.requests == [(SYMBOL, "1h", 2)]
++    connector.check("1h", MIDNIGHT, MIDNIGHT)
++
++
++async def test_interrupted_during_several_candles(connector):
++    await connector.receive("1h", MIDNIGHT + 600)
++    connector.interrupt("1h")
++    await connector.receive("1h", MIDNIGHT + 4 * HOUR + 20)
++    await connector.refilled()
++    assert connector.exchange_manager.exchange.requests == [(SYMBOL, "1h", 5)]
++    connector.check("1h", MIDNIGHT, MIDNIGHT + 3 * HOUR)
++
++
++@pytest.mark.parametrize("error", [ccxt.RequestTimeout("no answer"), None])
++async def test_refill_fails_then_works(connector, error):
++    rest = connector.exchange_manager.exchange
++    await connector.receive("1h", MIDNIGHT + HOUR - 120)
++    connector.interrupt("1h")
++    warnings = []
++    if error is None:
++        # the exchange answers without the candle
++        answer = mock.patch.object(rest, "get_symbol_prices", mock.AsyncMock(return_value=[]))
++    else:
++        answer = mock.patch.object(rest, "error", error)
++    with answer, mock.patch.object(connector.logger, "warning", warnings.append):
++        await connector.receive("1h", MIDNIGHT + HOUR + 300)
++        await connector.refilled()
++    assert len(warnings) == 1 and warnings[0].startswith(f"Candle refill failed for {SYMBOL} on 1h")
++    # as it was received before the interruption
++    assert connector.stored("1h").get_symbol_volume_candles().tolist() == [HOUR - 120]
++    assert connector.closed == [("1h", MIDNIGHT)]
++    # the stream goes on
++    await connector.receive("1h", MIDNIGHT + 2 * HOUR - 1)
++    assert connector.running["1h"][CLOSE] == MIDNIGHT + 2 * HOUR - 1
++    # next candle: both are replaced by their full version, and no candle is pushed twice
++    await connector.receive("1h", MIDNIGHT + 2 * HOUR + 1)
++    await connector.refilled()
++    connector.check("1h", MIDNIGHT, MIDNIGHT + HOUR)
++    assert connector.closed == [("1h", MIDNIGHT), ("1h", MIDNIGHT + HOUR)]
++
++
++async def test_refill_fails_after_several_missed_candles(connector):
++    rest = connector.exchange_manager.exchange
++    await connector.receive("1h", MIDNIGHT + 600)
++    connector.interrupt("1h")
++    with mock.patch.object(rest, "error", ccxt.NetworkError("no answer")):
++        await connector.receive("1h", MIDNIGHT + 4 * HOUR + 20)
++        await connector.refilled()
++        await connector.receive("1h", MIDNIGHT + 5 * HOUR + 20)
++        await connector.refilled()
++    assert connector.stored("1h").get_symbol_time_candles().tolist() == [MIDNIGHT, MIDNIGHT + 4 * HOUR]
++    await connector.receive("1h", MIDNIGHT + 6 * HOUR + 20)
++    await connector.refilled()
++    connector.check("1h", MIDNIGHT, MIDNIGHT + 5 * HOUR)
++
++
++async def test_updates_do_not_wait_for_the_refill(connector):
++    rest = connector.exchange_manager.exchange
++    await connector.receive("1h", MIDNIGHT + HOUR - 120)
++    connector.interrupt("1h")
++    rest.gate.clear()
++    for now in range(MIDNIGHT + HOUR + 60, MIDNIGHT + HOUR + 120):
++        await asyncio.wait_for(connector.receive("1h", now), 1)
++        assert connector.running["1h"][CLOSE] == now
++    assert connector.closed == []
++    # interrupted again while the exchange did not answer, and the next candle closes before it answers
++    connector.interrupt("1h")
++    await asyncio.wait_for(connector.receive("1h", MIDNIGHT + 2 * HOUR + 5), 1)
++    assert connector.running["1h"][CLOSE] == MIDNIGHT + 2 * HOUR + 5
++    assert connector.closed == []
++    rest.gate.set()
++    await connector.refilled()
++    connector.check("1h", MIDNIGHT, MIDNIGHT + HOUR)
++    assert connector.closed == [("1h", MIDNIGHT), ("1h", MIDNIGHT + HOUR)]
++
++
++@pytest.mark.parametrize("error", [
++    ccxt.RequestTimeout("timed out due to a ping-pong keepalive missing on time"),
++    ccxt.NetworkError("Connection closed by remote server, closing code 1006"),
++    ccxt.ExchangeClosedByUser("closed"),
++])
++async def test_feed_task_registers_interruptions(connector, error):
++    received = []
++
++    async def watch_ohlcv(**_):
++        received.append(1)
++        if len(received) == 1:
++            now = MIDNIGHT + HOUR - 120
++        elif len(received) == 2:
++            raise error
++        elif len(received) == 3:
++            now = MIDNIGHT + HOUR + 300
++        else:
++            connector.should_stop = True
++            now = MIDNIGHT + HOUR + 301
++        connector.exchange_manager.exchange.now = now
++        candle = candle_at("1h", now)
++        return [[candle[TIME] * 1000] + candle[1:]]
++
++    connector._last_close_time = 1e12  # don't close the client, it's a mock
++    with mock.patch.object(connector, "_wait_for_initialization", mock.AsyncMock(return_value=True)), \
++         mock.patch.object(connector, "_get_feed_generator_by_feed", lambda: {Feeds.CANDLE: watch_ohlcv}), \
++         mock.patch.object(connector, "SHORT_RECONNECT_DELAY", 0), \
++         mock.patch.object(connector, "LONG_RECONNECT_DELAY", 0):
++        await asyncio.wait_for(
++            connector._feed_task(Feeds.CANDLE, connector.candle, watch_ohlcv, symbol=SYMBOL, timeframe="1h"), 10
++        )
++    await connector.refilled()
++    connector.check("1h", MIDNIGHT, MIDNIGHT)
++    assert connector.running["1h"][CLOSE] == MIDNIGHT + HOUR + 301
++
++
++async def test_ping_interval(connector):
++    client = mock.Mock(streaming={"keepAlive": 180000, "other": 1})
++    connector.exchange_manager.exchange = mock.Mock(requires_authentication=mock.Mock(return_value=False))
++    with mock.patch.object(ccxt_client_util, "create_client", mock.Mock(return_value=(client, False))), \
++         mock.patch.object(ccxt_client_util, "set_sandbox_mode", mock.Mock()):
++        connector._create_client()
++        assert connector.client.streaming == {"keepAlive": 180000, "other": 1}
++        with mock.patch.object(connector, "PING_INTERVAL", 20):
++            connector._create_client()
++        assert connector.client.streaming == {"keepAlive": 20000, "other": 1}
++
++
++async def _send_with_interval(connector, streams, exchange_id, message_interval, feeds_count):
++    """
++    Starts feeds, interrupts their connection while they subscribe, and restarts all of them while they subscribe again
++    :return: the time of each message by connection. Time only goes by when ccxt is waiting to send a message
++    """
++    now = [0]
++    sent = {}
++
++    async def wait(delay):
++        now[0] += delay
++        await asyncio.sleep(0)
++
++    async def send(client, _):
++        sent.setdefault(client, []).append(now[0])
++
++    async def sent_messages(connections, count):
++        async with asyncio.timeout(20):
++            while len(sent) < connections or len(list(sent.values())[-1]) < count:
++                await asyncio.sleep(0)
++
++    exchange = getattr(ccxt.pro, exchange_id)({"enableRateLimit": True})
++    connector._last_close_time = 1e12   # don't close
++    with mock.patch.object(ccxt_client_util, "create_client", mock.Mock(return_value=(exchange, False))), \
++         mock.patch.object(ccxt_client_util, "set_sandbox_mode", mock.Mock()), \
++         mock.patch.object(connector, "MESSAGE_INTERVAL", message_interval), \
++         mock.patch.object(connector, "SHORT_RECONNECT_DELAY", 0), \
++         mock.patch.object(connector, "LONG_RECONNECT_DELAY", 0), \
++         mock.patch.object(connector, "_check_next_silent_feed", mock.AsyncMock()), \
++         mock.patch.object(throttler, "time", lambda: now[0]), \
++         mock.patch.object(throttler, "asyncio", mock.Mock(wraps=asyncio, sleep=wait)), \
++         mock.patch.object(Client, "send", send):
++        rest_exchange = connector.exchange_manager.exchange
++        connector.exchange_manager.exchange = mock.Mock(requires_authentication=mock.Mock(return_value=False))
++        connector._create_client()
++        connector.exchange_manager.exchange = rest_exchange
++        streams.client = connector.client
++        connector.filtered_pairs = [f"{index}/USDT" for index in range(feeds_count)]
++        for symbol in connector.filtered_pairs:
++            await streams.start_feed(symbol=symbol)
++        await sent_messages(1, feeds_count // 2)
++        next(iter(connector.client.clients.values())).on_error(ccxt.NetworkError("closed"))
++        await sent_messages(2, feeds_count // 2)
++        check_task = asyncio.create_task(connector._restart_silent_feeds())
++        for task in list(connector.feed_tasks.values()):
++            task.cancel()
++        await sent_messages(2, 2 * feeds_count)
++        connector.should_stop = True
++        await asyncio.wait_for(check_task, 1)
++    return [times for times in sent.values()]
++
++
++def _most_messages(times, seconds):
++    return max(sum(start <= time_ <= start + seconds for time_ in times) for start in times)
++
++
++@pytest.mark.parametrize("exchange_id, message_interval, feeds_count, other_messages, limits", [
++    # MESSAGE_INTERVAL of the exchange's connector, messages that are not sent by feeds: pings (and pongs),
++    # maximum number of messages by seconds
++    ("binance", 0.6, 36, 2, {1: 5}),
++    ("bitget", 0.15, 53, 1, {1: 10, 5: 50}),
++])
++async def test_messages_stay_below_the_limits_of_the_exchange(
++    connector, streams, exchange_id, message_interval, feeds_count, other_messages, limits
++):
++    connections = await _send_with_interval(connector, streams, exchange_id, message_interval, feeds_count)
++    assert len(connections) == 2
++    assert len(connections[1]) >= 2 * feeds_count
++    for seconds, limit in limits.items():
++        for times in connections:
++            assert _most_messages(times, seconds) + other_messages < limit
++
++
++@pytest.mark.parametrize("exchange_id, feeds_count, other_messages, limits", [
++    ("binance", 36, 2, {1: 5}),
++    ("bitget", 53, 1, {1: 10, 5: 50}),
++])
++async def test_ccxt_message_interval_is_not_enough(
++    connector, streams, exchange_id, feeds_count, other_messages, limits
++):
++    # when this fails, ccxt changed: MESSAGE_INTERVAL might not be required anymore
++    connections = await _send_with_interval(connector, streams, exchange_id, None, feeds_count)
++    for seconds, limit in limits.items():
++        assert _most_messages(connections[1], seconds) + other_messages > limit
++
++
++QUIET_SYMBOL = "ETH/USDT"
++
++
++class Streams:
++    """
++    Candle feeds on a real ccxt websocket client. Connections are always established but never receive anything by
++    themselves. The rest api gives a closed candle and an open one with self.volumes
++    """
++    def __init__(self, connector):
++        self.connector = connector
++        self.client = connector.client = ccxt.pro.bitget({"enableRateLimit": False})
++        self.sent = []
++        self.received = []
++        self.volumes = {SYMBOL: 1, QUIET_SYMBOL: 1}
++        self.hours = 0
++        self.error = None
++        self.requests = []
++        connector.filtered_pairs = [SYMBOL, QUIET_SYMBOL]
++        connector.exchange_manager.exchange.get_symbol_prices = self.get_symbol_prices
++
++    async def get_symbol_prices(self, symbol, time_frame, limit=None):
++        self.requests.append((symbol, time_frame.value, limit))
++        if self.error is not None:
++            raise self.error
++        # without any trade, a new candle has the price of the previous one and no volume
++        return [[self.hours * HOUR, 1, 1, 1, 1, 9 if self.hours == 0 else 0],
++                [(self.hours + 1) * HOUR, 1, 1, 1, 1, self.volumes[symbol]]]
++
++    async def watch_ohlcv(self, symbol=None, timeframe=None):
++        message_hash = f"candles:{timeframe}:{symbol}"
++        return await self.client.watch("ws://127.0.0.1/ws", message_hash, message_hash, message_hash)
++
++    async def callback(self, _, symbol=None, timeframe=None):
++        self.received.append((symbol, timeframe))
++
++    async def start_feed(self, symbol=SYMBOL, timeframe="1h"):
++        self.connector._create_task_if_necessary(
++            Feeds.CANDLE, self.callback, self.watch_ohlcv, symbol=symbol, timeframe=timeframe
++        )
++        await self.settle()
++        return list(self.connector.feed_tasks)[-1]
++
++    async def settle(self):
++        for _ in range(20):
++            await asyncio.sleep(0)
++
++    async def check(self, *traded_symbols):
++        for symbol in traded_symbols:
++            self.volumes[symbol] += 1
++        await self.connector._check_next_silent_feed()
++        await self.settle()
++
++    async def update(self, symbol=SYMBOL, timeframe="1h"):
++        """
++        the exchange only sends updates of what has been subscribed to on its current connection
++        """
++        message_hash = f"candles:{timeframe}:{symbol}"
++        for client in self.client.clients.values():
++            if (client, message_hash) in self.sent:
++                client.resolve([1], message_hash)
++        await self.settle()
++
++
++@pytest_asyncio.fixture
++async def streams(connector):
++    created = Streams(connector)
++
++    async def connect(client, *_):
++        client.connection = mock.Mock(closed=False, close=mock.AsyncMock())
++        client.connected.resolve(client.url)
++
++    async def send(client, message):
++        created.sent.append((client, message))
++
++    with mock.patch.object(Client, "open", connect), \
++         mock.patch.object(Client, "send", send), \
++         mock.patch.object(connector, "_wait_for_initialization", mock.AsyncMock(return_value=True)), \
++         mock.patch.object(connector, "_get_feed_generator_by_feed", lambda: {Feeds.CANDLE: created.watch_ohlcv}), \
++         mock.patch.object(connector, "SILENT_FEEDS_CHECK_INTERVAL", 0), \
++         mock.patch.object(connector, "SILENT_FEED_DELAY", 0):
++        yield created
++        connector.should_stop = True
++        for task in connector.feed_tasks.values():
++            task.cancel()
++        await asyncio.gather(*connector.feed_tasks.values(), return_exceptions=True)
++        await created.client.close()
++
++
++async def test_feed_waiting_on_a_dropped_connection_is_restarted(connector, streams):
++    identifier = await streams.start_feed()
++    dropped = streams.client.clients.popitem()[1]
++    await streams.update()
++    assert streams.received == []
++    with mock.patch.object(connector, "_register_interrupted_candle") as register_mock:
++        await streams.check()
++        register_mock.assert_not_called()
++        await streams.check(SYMBOL)
++        register_mock.assert_called_once_with(Feeds.CANDLE, {"symbol": SYMBOL, "timeframe": "1h"})
++    await streams.update()
++    assert streams.received == [(SYMBOL, "1h")]
++    assert [client is dropped for client, _ in streams.sent] == [True, False]
++    assert dropped.futures["candles:1h:BTC/USDT"].cancelled()
++    assert not connector.feed_tasks[identifier].done()
++
++
++async def test_feed_waiting_on_a_connection_that_was_never_made_is_restarted(connector, streams):
++    async def cancelled_attempt(client, *_):
++        client.connectionStarted = streams.client.milliseconds()
++
++    with mock.patch.object(Client, "open", cancelled_attempt):
++        await streams.start_feed()
++        other = await streams.start_feed(timeframe="4h")
++    never_made = next(iter(streams.client.clients.values()))
++    await streams.check()
++    # a connection that might still be made is kept
++    await connector._restart_candle_feed(other, "test")
++    assert list(streams.client.clients.values()) == [never_made]
++    never_made.connectionStarted -= 60000
++    await streams.update()
++    await streams.update(timeframe="4h")
++    assert streams.received == []
++    for _ in range(6):  # one feed per check, 2 checks per feed
++        await streams.check(SYMBOL)
++        await streams.update()
++        await streams.update(timeframe="4h")
++    assert never_made not in streams.client.clients.values()
++    assert set(streams.received) == {(SYMBOL, "1h"), (SYMBOL, "4h")}
++
++
++async def test_feed_with_a_lost_subscription_is_restarted_alone(connector, streams):
++    await streams.start_feed()
++    others = [await streams.start_feed(timeframe="4h"), await streams.start_feed(symbol=f"W{SYMBOL}")]
++    other_tasks = [connector.feed_tasks[other] for other in others]
++    client = next(iter(streams.client.clients.values()))
++    streams.sent.remove((client, "candles:1h:BTC/USDT"))    # the exchange doesn't know about it
++    with mock.patch.object(Client, "close") as close_mock:
++        for _ in range(2):
++            await streams.check(SYMBOL)     # 1h
++            await streams.update(timeframe="4h")
++            await streams.update(symbol=f"W{SYMBOL}")
++        close_mock.assert_not_called()
++    assert list(streams.client.clients.values()) == [client]
++    # the other feeds didn't have to subscribe again, similar names included
++    message_hashes = ["candles:4h:BTC/USDT", "candles:1h:WBTC/USDT", "candles:1h:BTC/USDT"]
++    assert streams.sent == [(client, message_hash) for message_hash in message_hashes]
++    assert [connector.feed_tasks[other] for other in others] == other_tasks
++    await streams.update()
++    assert streams.received == [(SYMBOL, "4h"), (f"W{SYMBOL}", "1h")] * 2 + [(SYMBOL, "1h")]
++    # nothing is left behind
++    assert sorted(client.futures) == sorted(client.subscriptions) == sorted(message_hashes)
++    assert not any(future.done() for future in client.futures.values())
++
++
++async def test_cancelled_feed_is_restarted_without_rest_request(connector, streams):
++    identifier = await streams.start_feed()
++    with mock.patch.object(connector, "_check_next_silent_feed", mock.AsyncMock()):
++        check_task = asyncio.create_task(connector._restart_silent_feeds())
++        cancelled_task = connector.feed_tasks[identifier]
++        cancelled_task.cancel()
++        await streams.settle()
++        assert cancelled_task.cancelled()
++        assert not connector.feed_tasks[identifier].done()
++        await streams.update()
++        assert streams.received == [(SYMBOL, "1h")]
++        assert streams.requests == []
++        # no restart after a stop
++        connector.should_stop = True
++        connector.feed_tasks[identifier].cancel()
++        await asyncio.wait_for(check_task, 1)
++        assert connector.feed_tasks[identifier].cancelled()
++
++
++async def test_feed_of_a_quiet_pair_is_not_restarted(connector, streams):
++    identifier = await streams.start_feed(symbol=QUIET_SYMBOL)
++    task = connector.feed_tasks[identifier]
++    for _ in range(5):
++        await streams.check()
++    # new candles without any trade
++    for _ in range(5):
++        streams.hours += 1
++        streams.volumes[QUIET_SYMBOL] = 0
++        await streams.check()
++    assert streams.requests == [(QUIET_SYMBOL, "1h", 2)] * 10
++    assert connector.feed_tasks[identifier] is task
++    assert len(streams.sent) == 1
++    # the first trade of a new candle
++    await streams.check(QUIET_SYMBOL)
++    assert connector.feed_tasks[identifier] is not task
++    await streams.update(symbol=QUIET_SYMBOL)
++    assert streams.received == [(QUIET_SYMBOL, "1h")]
++
++
++async def test_feed_with_updates_is_not_restarted(connector, streams):
++    identifier = await streams.start_feed()
++    task = connector.feed_tasks[identifier]
++    for _ in range(10):
++        await streams.check(SYMBOL)
++        await streams.update()
++    # the update arrives right after the rest request
++    await streams.check(SYMBOL)
++    get_symbol_prices = streams.get_symbol_prices
++
++    async def update_then_get_symbol_prices(*args, **kwargs):
++        prices = await get_symbol_prices(*args, **kwargs)
++        await streams.update()
++        return prices
++
++    with mock.patch.object(connector.exchange_manager.exchange, "get_symbol_prices", update_then_get_symbol_prices):
++        await streams.check(SYMBOL)
++    assert connector.feed_tasks[identifier] is task
++    assert len(streams.sent) == 1
++
++
++async def test_feed_that_waits_after_an_error_is_left_alone(connector, streams):
++    identifier = await streams.start_feed()
++    task = connector.feed_tasks[identifier]
++    connector._last_close_time = 1e12   # don't close
++    client = next(iter(streams.client.clients.values()))
++    with mock.patch.object(connector, "SHORT_RECONNECT_DELAY", 0.05), \
++         mock.patch.object(connector, "LONG_RECONNECT_DELAY", 0.05), \
++         mock.patch.object(connector, "SILENT_FEED_DELAY", 300):
++        for error_during_request in (False, True):
++            # silent for a long time
++            connector._candle_feeds_events[("1h", SYMBOL)] -= 1000
++            connector._silent_feeds_checks.clear()
++            requests = len(streams.requests)
++            await streams.check()
++            assert len(streams.requests) == requests + 1
++            connector._silent_feeds_checks[identifier] = (0, *connector._silent_feeds_checks[identifier][1:])
++            get_symbol_prices = streams.get_symbol_prices
++
++            async def error_then_get_symbol_prices(*args, **kwargs):
++                client.on_error(ccxt.NetworkError("closed"))
++                return await get_symbol_prices(*args, **kwargs)
++
++            if error_during_request:
++                with mock.patch.object(
++                    connector.exchange_manager.exchange, "get_symbol_prices", error_then_get_symbol_prices
++                ):
++                    await streams.check(SYMBOL)
++            else:
++                client.on_error(ccxt.NetworkError("closed"))
++                await streams.settle()
++            requests = len(streams.requests)
++            for _ in range(3):
++                await streams.check(SYMBOL)
++            assert len(streams.requests) == requests
++            assert connector.feed_tasks[identifier] is task
++            await asyncio.sleep(0.1)
++            client = next(iter(streams.client.clients.values()))
++    await streams.update()
++    assert streams.received == [(SYMBOL, "1h")]
++    assert connector.feed_tasks[identifier] is task
++
++
++async def test_never_2_tasks_for_the_same_feed(connector, streams):
++    running = []
++    most_running = []
++    watch_ohlcv = streams.watch_ohlcv
++
++    async def slow_to_end(**kwargs):
++        running.append(1)
++        most_running.append(len(running))
++        try:
++            return await watch_ohlcv(**kwargs)
++        finally:
++            await asyncio.sleep(0.05)
++            running.pop()
++
++    slow_to_end.__name__ = "watch_ohlcv"
++    with mock.patch.object(connector, "_get_feed_generator_by_feed", lambda: {Feeds.CANDLE: slow_to_end}):
++        connector._create_task_if_necessary(Feeds.CANDLE, streams.callback, slow_to_end, symbol=SYMBOL, timeframe="1h")
++        await streams.settle()
++        for _ in range(4):
++            await streams.check(SYMBOL)
++        assert len(streams.sent) == 3   # restarted twice
++        assert max(most_running) == len(running) == 1
++        assert len(connector.feed_tasks) == 1
++        # a feed that doesn't end is not replaced
++        task = connector.feed_tasks[next(iter(connector.feed_tasks))]
++        with mock.patch.object(connector, "SILENT_FEED_TIMEOUT", 0.01), pytest.raises(TimeoutError):
++            await connector._restart_candle_feed(next(iter(connector.feed_tasks)), "test")
++        assert list(connector.feed_tasks.values()) == [task]
++        await asyncio.wait([task])
++
++
++async def test_checks_go_on_after_any_error(connector, streams):
++    identifier = await streams.start_feed()
++    streams.client.clients.clear()
++    task = connector.feed_tasks[identifier]
++    never = asyncio.Event()
++
++    async def no_answer(*_, **__):
++        await never.wait()
++
++    async def checked(count):
++        target = len(streams.requests) + count
++        async with asyncio.timeout(5):
++            while len(streams.requests) < target:
++                await asyncio.sleep(0.001)
++
++    connector.logger = mock.Mock()
++    check_task = asyncio.create_task(connector._restart_silent_feeds())
++    for error in (ccxt.NetworkError("unreachable"), ValueError("unexpected"), asyncio.CancelledError()):
++        streams.error = error
++        await checked(3)
++    with mock.patch.object(connector.exchange_manager.exchange, "get_symbol_prices", no_answer), \
++         mock.patch.object(connector, "SILENT_FEED_TIMEOUT", 0.01):
++        await asyncio.sleep(0.1)
++    assert not check_task.done()
++    assert connector.feed_tasks[identifier] is task
++    logged = [call.args[0] for call in connector.logger.warning.call_args_list]
++    assert [
++        next(name for name in ("NetworkError", "ValueError", "CancelledError", "TimeoutError") if name in message)
++        for message in logged
++    ] == ["NetworkError", "ValueError", "CancelledError", "TimeoutError"]
++    # it still does its work
++    streams.error = None
++    await checked(2)
++    streams.volumes[SYMBOL] += 1
++    await checked(2)
++    await streams.settle()
++    assert connector.feed_tasks[identifier] is not task
++    assert not check_task.done()
++    # and ends with the websocket
++    connector.should_stop = True
++    await asyncio.wait_for(check_task, 1)
++
++
++async def test_errors_of_checks_are_logged_again_after_an_hour(connector, streams):
++    now = [1000]
++    failed_checks = []
++    logged_after = []
++
++    async def failing_check():
++        failed_checks.append(1)
++        raise ccxt.NetworkError("unreachable")
++
++    async def checked(count):
++        target = len(failed_checks) + count
++        async with asyncio.timeout(5):
++            while len(failed_checks) < target:
++                await asyncio.sleep(0.001)
++
++    connector.logger = mock.Mock(warning=mock.Mock(side_effect=lambda *_: logged_after.append(len(failed_checks))))
++    with mock.patch.object(connector, "_check_next_silent_feed", failing_check), \
++         mock.patch.object(ccxt_websocket_connector, "time", mock.Mock(wraps=time, monotonic=lambda: now[0])):
++        check_task = asyncio.create_task(connector._restart_silent_feeds())
++        await checked(10)
++        now[0] += 3599
++        await checked(10)
++        assert logged_after == [1]
++        now[0] += 1
++        await checked(10)
++        assert len(logged_after) == 2
++        now[0] += 3599
++        await checked(10)
++        assert len(logged_after) == 2
++        connector.should_stop = True
++        await asyncio.wait_for(check_task, 1)
++    # each log has the number of failed checks since the previous one
++    for call, count in zip(connector.logger.warning.call_args_list, (1, logged_after[1] - 1), strict=True):
++        assert f"NetworkError, {count} failed checks" in call.args[0]
++
++
++async def test_checks_end_when_they_are_cancelled(connector, streams):
++    check_task = asyncio.create_task(connector._restart_silent_feeds())
++    await streams.settle()
++    check_task.cancel()
++    await asyncio.wait([check_task], timeout=1)
++    assert check_task.cancelled()
++
++
++async def test_feed_of_a_removed_pair_is_not_restarted(connector, streams):
++    silent, cancelled = await streams.start_feed(), await streams.start_feed(timeframe="4h")
++    connector.remove_pairs([SYMBOL])
++    connector.feed_tasks[cancelled].cancel()
++    tasks = list(connector.feed_tasks.values())
++    check_task = asyncio.create_task(connector._restart_silent_feeds())
++    for _ in range(5):
++        await streams.check(SYMBOL)
++    assert streams.requests == []
++    assert list(connector.feed_tasks.values()) == tasks
++    assert connector.feed_tasks[silent] is tasks[0]
++    connector.should_stop = True
++    await asyncio.wait_for(check_task, 1)
++
++
++async def test_checks_of_many_feeds_are_limited(connector, streams):
++    tasks = [
++        connector.feed_tasks[await streams.start_feed(timeframe=time_frame, symbol=symbol)]
++        for time_frame in SECONDS for symbol in (SYMBOL, QUIET_SYMBOL)
++    ]
++    streams.error = ccxt.NetworkError("unreachable")
++    sleeps = []
++    sleep = asyncio.sleep
++
++    async def counted_sleep(delay, *_):
++        sleeps.append(delay)
++        connector.should_stop = len(sleeps) > 30
++        await sleep(0)
++
++    with mock.patch.object(connector, "SILENT_FEEDS_CHECK_INTERVAL", 5), \
++         mock.patch.object(asyncio, "sleep", counted_sleep):
++        await connector._restart_silent_feeds()
++    # an exchange that can't be reached: one request at most after each sleep, every feed in turn, no restart
++    assert sleeps == [5] * 31
++    assert len(streams.requests) == 30
++    assert len(set(streams.requests[:len(tasks)])) == len(tasks)
++    assert list(connector.feed_tasks.values()) == tasks
++    # recently checked feeds and feeds with a recent event are left alone
++    connector.should_stop = False
++    with mock.patch.object(connector, "SILENT_FEED_DELAY", 300):
++        await connector._check_next_silent_feed()
++    assert len(streams.requests) == 30
++
++
++async def test_feed_that_ended_on_purpose_is_not_restarted(connector, streams):
++    with mock.patch.object(streams.client, "watch", mock.Mock(side_effect=ccxt.BadRequest("unknown symbol"))), \
++         mock.patch.object(connector, "LONG_RECONNECT_DELAY", 0):
++        identifier = await streams.start_feed()
++        task = connector.feed_tasks[identifier]
++        await asyncio.wait([task], timeout=1)
++    assert task.done() and not task.cancelled()
++    for _ in range(3):
++        await streams.check(SYMBOL)
++    assert streams.requests == []
++    assert connector.feed_tasks[identifier] is task
++
++
++@contextlib.asynccontextmanager
++async def _running_closing(connector, streams):
++    """
++    a closing that only ends when the given event is set, as when the exchange is slow to answer it
++    """
++    answered = asyncio.Event()
++    for client in streams.client.clients.values():
++        client.connection.close = answered.wait
++    connector._last_close_time = 0
++    closing = asyncio.create_task(connector._close_exchange_to_force_reconnect())
++    await streams.settle()
++    try:
++        yield closing, answered
++    finally:
++        answered.set()
++        await closing
++
++
++async def test_closing_does_not_end_any_feed(connector, streams):
++    identifiers = [await streams.start_feed(), await streams.start_feed(timeframe="4h")]
++    tasks = [connector.feed_tasks[identifier] for identifier in identifiers]
++    closed = next(iter(streams.client.clients.values()))
++    connector._last_close_time = 0
++    with mock.patch.object(connector, "SHORT_RECONNECT_DELAY", 0), \
++         mock.patch.object(connector, "_register_interrupted_candle") as register_mock, \
++         mock.patch.object(connector.logger, "debug") as debug_mock:
++        assert await connector._close_exchange_to_force_reconnect() is True
++        await streams.settle()
++        assert register_mock.mock_calls == [
++            mock.call(Feeds.CANDLE, {"symbol": SYMBOL, "timeframe": time_frame}) for time_frame in ("1h", "4h")
++        ]
++    # one line per closing tells how many requests got cancelled
++    assert len([call for call in debug_mock.mock_calls if "2 waiting requests got cancelled" in call.args[0]]) == 1
++    assert [connector.feed_tasks[identifier] for identifier in identifiers] == tasks
++    assert not any(task.done() for task in tasks)
++    assert [client is closed for client, _ in streams.sent] == [True, True, False, False]
++    await streams.update()
++    await streams.update(timeframe="4h")
++    assert streams.received == [(SYMBOL, "1h"), (SYMBOL, "4h")]
++
++
++async def test_feeds_do_not_ask_while_closing(connector, streams):
++    await streams.start_feed()
++    closed = next(iter(streams.client.clients.values()))
++    with mock.patch.object(connector, "SHORT_RECONNECT_DELAY", 0):
++        async with _running_closing(connector, streams) as (closing, answered):
++            # the first feed would ask again and the second one for the first time
++            await streams.start_feed(timeframe="4h")
++            assert len(streams.sent) == 1
++            answered.set()
++            # the feeds ask as soon as it ends: these requests have to survive
++            assert await closing is True
++            await streams.settle()
++    opened = next(iter(streams.client.clients.values()))
++    assert opened is not closed
++    assert sorted(message_hash for client, message_hash in streams.sent[1:] if client is opened) == [
++        "candles:1h:BTC/USDT", "candles:4h:BTC/USDT"
++    ]
++    assert len(streams.sent) == 3
++    assert not any(future.done() for future in opened.futures.values())
++    await streams.update()
++    await streams.update(timeframe="4h")
++    assert sorted(streams.received) == [(SYMBOL, "1h"), (SYMBOL, "4h")]
++
++
++async def test_closing_that_never_ends_does_not_block_the_feeds(connector, streams):
++    with mock.patch.object(connector, "CLOSING_TIMEOUT", 0.01), \
++         mock.patch.object(connector, "SHORT_RECONNECT_DELAY", 0):
++        await streams.start_feed()
++        async with _running_closing(connector, streams) as (closing, _):
++            assert len(streams.sent) == 1
++            streams.client.clients.clear()
++            await asyncio.sleep(0.05)
++            await streams.settle()
++            assert len(streams.sent) == 2
++            assert not closing.done()
++
++
++async def test_late_end_of_a_closing_does_not_end_the_next_one(connector, streams):
++    with mock.patch.object(connector, "SHORT_RECONNECT_DELAY", 0), \
++         mock.patch.object(connector, "LONG_RECONNECT_DELAY", 0):
++        await streams.start_feed()
++        connector.CLOSING_TIMEOUT = 0.01
++        async with _running_closing(connector, streams) as (first, first_answered):
++            streams.client.clients.clear()
++            await asyncio.sleep(0.05)
++            await streams.settle()
++            # the first one takes too long: the feed asked again
++            assert len(streams.sent) == 2
++            connector.CLOSING_TIMEOUT = 30
++            async with _running_closing(connector, streams) as (second, second_answered):
++                first_answered.set()
++                assert await first is True
++                # both feeds wait for the end of the second one, also the feed that only asks now
++                await streams.start_feed(timeframe="4h")
++                assert len(streams.sent) == 2
++                assert not second.done()
++                second_answered.set()
++                assert await second is True
++                await streams.settle()
++                assert len(streams.sent) == 4
++    await streams.update()
++    await streams.update(timeframe="4h")
++    assert streams.received == [(SYMBOL, "1h"), (SYMBOL, "4h")]
++
++
++async def test_stop_ends_all_feeds_at_once(connector, streams):
++    for time_frame in ("1h", "4h"):
++        await streams.start_feed(timeframe=time_frame)
++    await connector._inner_stop()
++    await streams.settle()
++    assert all(task.done() for task in connector.feed_tasks.values())
++    assert len(streams.sent) == 2
++
++
++async def test_stop_while_closing_ends_all_feeds_at_once(connector, streams):
++    for time_frame in ("1h", "4h"):
++        await streams.start_feed(timeframe=time_frame)
++    with mock.patch.object(connector, "SHORT_RECONNECT_DELAY", 0):
++        async with _running_closing(connector, streams) as (_, answered):
++            answered.set()
++            await connector._inner_stop()
++            await streams.settle()
++            assert all(task.done() for task in connector.feed_tasks.values())
++    assert len(streams.sent) == 2
++
++
++@pytest.mark.parametrize("request_cancelled_first", [False, True])
++async def test_cancelled_task_ends_when_its_request_is_cancelled_too(connector, streams, request_cancelled_first):
++    identifier = await streams.start_feed()
++    task = connector.feed_tasks[identifier]
++    request = next(iter(streams.client.clients.values())).futures["candles:1h:BTC/USDT"]
++    with mock.patch.object(connector, "SHORT_RECONNECT_DELAY", 0):
++        if request_cancelled_first:
++            request.cancel()
++            await connector._restart_candle_feed(identifier, "test")
++        else:
++            task.cancel()
++            request.cancel()
++            await connector._restart_candle_feed(identifier, "test")
++        await streams.settle()
++    assert task.cancelled()
++    assert connector.feed_tasks[identifier] is not task
++    # only the new task asked again
++    assert len(streams.sent) == 2
++    await streams.update()
++    assert streams.received == [(SYMBOL, "1h")]
++
++
++async def test_requests_that_are_always_cancelled_are_made_with_the_reconnect_delays(connector, streams):
++    delays = []
++    attempts = []
++    sleep = asyncio.sleep
++
++    async def watch_ohlcv(**_):
++        attempts.append(1)
++        if len(attempts) == 6:
++            connector.should_stop = True
++        raise asyncio.CancelledError
++
++    async def record_sleep(delay, *args):
++        delays.append(delay)
++        await sleep(0, *args)
++
++    connector._last_close_time = time.time()
++    with mock.patch.object(connector, "_get_feed_generator_by_feed", lambda: {Feeds.CANDLE: watch_ohlcv}), \
++         mock.patch.object(asyncio, "sleep", record_sleep), pytest.raises(asyncio.CancelledError):
++        await asyncio.wait_for(connector._feed_task(
++            Feeds.CANDLE, streams.callback, watch_ohlcv, symbol=SYMBOL, timeframe="1h"
++        ), 5)
++    assert len(attempts) == 6
++    assert delays == [connector.SHORT_RECONNECT_DELAY] + [connector.LONG_RECONNECT_DELAY] * 4

@@ -1,0 +1,556 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NeuralMimicry overlay <overlay@neuralmimicry.ai>
+Date: Fri, 01 Jan 2027 12:00:00 +0000
+Subject: [PATCH] keep candle feeds alive and candles complete when a websocket is interrupted
+
+Tag: build
+Ansible task: none
+
+A candle that was open when its websocket broke kept the values of the last
+message before the break. When the next candle was already open after the
+reconnect, the closed one stayed cut off, and candles that opened and closed in
+between were missing.
+
+Now the candles from the interrupted one on are requested from the exchange
+when the next candle opens, for this symbol and time frame only and through the
+usual requests queue. The closed candle is announced once, with its final
+values. Updates of the open candle do not wait for the answer. When the request
+fails, the candle is announced as it was received, a warning is logged, and the
+missing values are requested again when the next candle opens: they replace the
+stored ones without a second announcement. Nothing is requested when the
+interrupted candle is still open, its next update has all values.
+
+Closing the shared connection to force a reconnect lost feeds that were already
+asking again. ccxt cancels their requests, which ended the tasks of the feeds
+without a word. And it forgets the connection a moment later: requests made in
+between were never answered. Now a feed asks again when only its request got
+cancelled, after the usual delay, and no feed asks while a closing runs.
+
+A candle feed that got stuck is restarted, whatever the reason is. Every 6
+seconds, feeds whose task was cancelled without a stop are
+started again. A feed without any event for 5 minutes is compared with the
+exchange's candle, one request per 6 seconds at most: when there were trades
+between two looks and the feed still got nothing, it is started again. Feeds of
+pairs without trades are left alone, and the shared connection is never closed
+by this check. Its errors are logged once per hour and type.
+
+A websocket connector can set the time between 2 messages that it sends.
+Bitget ignores subscriptions above 50 within 5 seconds: with ccxt's pace, the
+last feeds of an OctoBot with more than 50 of them might never get anything.
+Binance closes connections that send more than 5 messages per second, pings and
+pongs included. Both connectors now stay below the documented limits, at a
+start, after a reconnect and when feeds are restarted.
+
+A websocket connector can set its ping interval. Binance's is now the one that
+its servers use: a connection that is silent without being closed is noticed
+within a minute instead of 6 to 9 minutes.
+
+---
+ .../binance_websocket_feed/binance_websocket.py    |   9 +
+ .../bitget_websocket_feed/bitget_websocket.py      |   4 +
+ .../exchange_data/ohlcv/candles_manager.py         |  15 +
+ .../connectors/ccxt/ccxt_websocket_connector.py    | 329 ++++++++++++++++++++-
+ 4 files changed, 347 insertions(+), 10 deletions(-)
+
+diff --git a/packages/tentacles/Trading/Exchange/binance_websocket_feed/binance_websocket.py b/packages/tentacles/Trading/Exchange/binance_websocket_feed/binance_websocket.py
+index 626c0dce146947e5cac1d28d9afd47007241f33d..adf7d671c0d4b076d49d1b77eb47dd451a16c829 100644
+--- a/packages/tentacles/Trading/Exchange/binance_websocket_feed/binance_websocket.py
++++ b/packages/tentacles/Trading/Exchange/binance_websocket_feed/binance_websocket.py
+@@ -26,6 +26,15 @@ class BinanceCCXTWebsocketConnector(exchanges.CCXTWebsocketConnector):
+         Feeds.TICKER: True,
+         Feeds.CANDLE: True,
+     }
++    # Same as the ping interval of Binance's servers (the ccxt value is 180): a dead connection is noticed within
++    # 60 seconds, the time that Binance waits for a pong before it closes a connection
++    # https://developers.binance.com/docs/binance-spot-api-docs/web-socket-streams
++    PING_INTERVAL = 20
++    # Binance disconnects a connection that sends more than 5 messages per second, pings and pongs included (same
++    # page), and might ban addresses that are disconnected repeatedly. 0.6: 2 subscriptions within any second at most,
++    # 4 messages with a ping and a pong. 0.5 would allow 3 and reach the limit with them. The ccxt value of 0.25 allows
++    # 5 subscriptions: nothing is left for a ping and a pong
++    MESSAGE_INTERVAL = 0.6
+ 
+     @classmethod
+     def get_name(cls):
+diff --git a/packages/tentacles/Trading/Exchange/bitget_websocket_feed/bitget_websocket.py b/packages/tentacles/Trading/Exchange/bitget_websocket_feed/bitget_websocket.py
+index b7643f7edadbf61f9e63b908ec449606c5b161a0..7110f0bbc06cc8103fc93f1be0fc7d65e9c5f1f3 100644
+--- a/packages/tentacles/Trading/Exchange/bitget_websocket_feed/bitget_websocket.py
++++ b/packages/tentacles/Trading/Exchange/bitget_websocket_feed/bitget_websocket.py
+@@ -25,6 +25,10 @@ class BitgetCCXTWebsocketConnector(exchanges.CCXTWebsocketConnector):
+         Feeds.TICKER: True,
+         Feeds.CANDLE: True,
+     }
++    # Bitget ignores subscriptions above 50 within 5 seconds and accepts 10 messages per second, including pings:
++    # 7 subscriptions per second and 34 within 5 seconds at most
++    # https://www.bitget.com/docs/classic/websocket/intro
++    MESSAGE_INTERVAL = 0.15
+ 
+     @classmethod
+     def get_name(cls):
+diff --git a/packages/trading/octobot_trading/exchange_data/ohlcv/candles_manager.py b/packages/trading/octobot_trading/exchange_data/ohlcv/candles_manager.py
+index 36ddb56e5313e3ccfa78a218ffb3991465c6625c..f57f02e9d92b68f37a0691f51f5b0d694bfc0419 100644
+--- a/packages/trading/octobot_trading/exchange_data/ohlcv/candles_manager.py
++++ b/packages/trading/octobot_trading/exchange_data/ohlcv/candles_manager.py
+@@ -141,6 +141,21 @@ class CandlesManager(util.Initializable):
+         # candle not in db, add it
+         self.add_new_candle(updated_candle)
+ 
++    def merge_candles(self, candles):
++        """
++        Replaces the candles that have the same open time as the given ones and adds the others at their place
++        :param candles: closed candles
++        """
++        prices = self.get_symbol_prices()
++        candles_by_time = {
++            float(candle[enums.PriceIndexes.IND_PRICE_TIME.value]): candle
++            for candle in (
++                [list(candle) for candle in zip(*(prices[index.value] for index in enums.PriceIndexes))]
++                + list(candles)
++            )
++        }
++        self.replace_all_candles([candles_by_time[candle_time] for candle_time in sorted(candles_by_time)])
++
+     def add_old_and_new_candles(self, candles_data):
+         """
+         Same as add_new_candle but also checks if old candles are missing
+diff --git a/packages/trading/octobot_trading/exchanges/connectors/ccxt/ccxt_websocket_connector.py b/packages/trading/octobot_trading/exchanges/connectors/ccxt/ccxt_websocket_connector.py
+index 362ef212f5ded99b1addc5599ca3a18c41d8b6bb..bb86f14eee06d2b74da7bbda81a3de577b328c2c 100644
+--- a/packages/trading/octobot_trading/exchanges/connectors/ccxt/ccxt_websocket_connector.py
++++ b/packages/trading/octobot_trading/exchanges/connectors/ccxt/ccxt_websocket_connector.py
+@@ -54,6 +54,10 @@ class CCXTWebsocketConnector(abstract_websocket_exchange.AbstractWebsocketExchan
+     FIX_CANDLES_TIMEZONE_IF_NEEDED: bool = False  # if True, the candles timestamps will be fixed to the UTC timezone, used when WS is returning candle timestamps in a non UTC timezone
+     REQUIRES_PROXY_IF_REST_PROXY_ENABLED: bool = False # if True, the ws connector will require a proxy if the rest proxy is enabled.
+     # If not provided, the ws connector won't be used
++    PING_INTERVAL: typing.Optional[float] = None  # seconds between 2 pings of the websocket connection, uses the ccxt
++    # value when None. ccxt closes a connection when its last pong is older than 2 intervals
++    MESSAGE_INTERVAL: typing.Optional[float] = None  # seconds between 2 messages sent on a websocket connection, uses
++    # the ccxt value when None. Exchanges limit them: messages above a limit are ignored or close the connection
+ 
+     IGNORED_FEED_PAIRS = {
+         # When ticker or future index is available : no need to calculate mark price from recent trades
+@@ -107,6 +111,12 @@ class CCXTWebsocketConnector(abstract_websocket_exchange.AbstractWebsocketExchan
+     EXCHANGE_CONSTRUCTOR_KWARGS = {}
+     SHORT_RECONNECT_DELAY = 0.5
+     LONG_RECONNECT_DELAY = 5
++    CLOSING_TIMEOUT = 30  # seconds: feeds wait for the end of a closing. A connection has 10 seconds to close
++    # candle feeds that got stuck are restarted, see _restart_silent_feeds
++    SILENT_FEEDS_CHECK_INTERVAL = 6  # seconds: at most 10 rest requests per minute, also when every feed is silent
++    SILENT_FEED_DELAY = 5 * commons_constants.MINUTE_TO_SECONDS  # much longer than any reconnect of a feed takes
++    SILENT_FEED_TIMEOUT = 30  # seconds: for an answer of the rest api and for the end of a cancelled feed
++    SILENT_FEEDS_ERROR_LOG_INTERVAL = commons_constants.HOURS_TO_SECONDS  # for each type of error
+ 
+     def __init__(
+         self,
+@@ -124,6 +134,9 @@ class CCXTWebsocketConnector(abstract_websocket_exchange.AbstractWebsocketExchan
+         self._subsequent_unordered_candles_count: dict[
+             str, dict[str, tuple[int, float]]
+         ] = {}  # dict values: tuple(candle_count, candle_time)
++        # open time of the candle that was open when the websocket got interrupted, by time frame and symbol
++        self._interrupted_candles: dict[tuple[str, str], float] = {}
++        self._refill_tasks: dict[tuple[str, str], asyncio.Task] = {}
+         self._errors_count: dict[str, dict[str, int]] = {}
+         self._start_time_millis: typing.Optional[int] = (
+             None  # used for the "since" param in CURRENT/CANDLE_TIME_FILTERED_CHANNELS
+@@ -159,7 +172,16 @@ class CCXTWebsocketConnector(abstract_websocket_exchange.AbstractWebsocketExchan
+         )
+         self.client: ccxt.Exchange = None  # type: ignore # ccxt.pro exchange: a ccxt.async_support exchange with websocket capabilities
+         self.feed_tasks: dict[str, asyncio.Task] = {}
++        # feed, callback and kwargs of each candle feed by feed_tasks identifier
++        self._candle_feeds: dict[str, tuple] = {}
++        # time of the last request or error of each candle feed, by time frame and symbol
++        self._candle_feeds_events: dict[tuple[str, str], float] = {}
++        # time of the last check, last event at that time and candles of the exchange, by feed_tasks identifier
++        self._silent_feeds_checks: dict[str, tuple[float, float, list]] = {}
++        self._silent_feeds_task: typing.Optional[asyncio.Task] = None
+         self._last_close_time: float = 0
++        # set while the connections are being closed to force a reconnect, done at the end
++        self._closing: typing.Optional[asyncio.Future] = None
+         self._last_message_time: float = 0
+         self.throttled_ws_updates: float = trading_constants.THROTTLED_WS_UPDATES
+ 
+@@ -182,6 +204,7 @@ class CCXTWebsocketConnector(abstract_websocket_exchange.AbstractWebsocketExchan
+         self.stopped_event = asyncio.Event()
+         self.local_loop = asyncio.get_event_loop()
+         await self._init_client()
++        self._silent_feeds_task = asyncio.create_task(self._restart_silent_feeds())
+         # keep loop open till stop is called
+         await self.stopped_event.wait()
+ 
+@@ -311,6 +334,15 @@ class CCXTWebsocketConnector(abstract_websocket_exchange.AbstractWebsocketExchan
+             # which is not yet supported
+             allow_request_counter=False,
+         )
++        if self.PING_INTERVAL is not None:
++            self.client.streaming = {
++                **(self.client.streaming or {}),
++                "keepAlive": self.PING_INTERVAL * commons_constants.MSECONDS_TO_SECONDS,
++            }
++        if self.MESSAGE_INTERVAL is not None:
++            # ccxt waits for cost / refillRate milliseconds after a message
++            cost = self.MESSAGE_INTERVAL * commons_constants.MSECONDS_TO_SECONDS * self.client.tokenBucket["refillRate"]
++            self.client.options["ws"] = {**(self.client.options.get("ws") or {}), "cost": cost}
+         if self.exchange_manager.exchange.is_supporting_sandbox():
+             ccxt_client_util.set_sandbox_mode(self, self.exchange_manager.is_sandboxed)
+     
+@@ -363,15 +395,46 @@ class CCXTWebsocketConnector(abstract_websocket_exchange.AbstractWebsocketExchan
+             # Close client to force connections re-open. The next watch_xyz will recreate the connection
+             self._last_close_time = time.time()
+             self.logger.debug(f"Closing exchange connection.")
+-            await self.client.close()
+-            if self.RECREATE_CLIENT_ON_DISCONNECT:
+-                self._create_client()
++            cancelled_requests = sum(
++                not future.done()
++                for client in (self.client.clients or {}).values()
++                for future in client.futures.values()
++            )
++            self._closing = closing = asyncio.get_running_loop().create_future()
++            try:
++                await self.client.close()
++                if self.RECREATE_CLIENT_ON_DISCONNECT:
++                    self._create_client()
++            finally:
++                if self._closing is closing:
++                    self._closing = None
++                closing.set_result(None)
+             self.logger.debug(
+-                "Exchange connection closed. The next watch-xyz will re-open it."
++                f"Exchange connection closed, {cancelled_requests} waiting requests got cancelled: their feeds will "
++                f"ask again. The next watch-xyz will re-open it."
+             )
+             return True
+         return False
+ 
++    async def _wait_for_closing(self):
++        """
++        ccxt cancels the requests of a connection first and forgets the connection later. Nothing ever answers a
++        request that is made in between: no feed is allowed to ask before the end
++        """
++        closing = self._closing
++        await asyncio.wait([closing], timeout=self.CLOSING_TIMEOUT)
++        if self._closing is closing:
++            self._closing = None  # don't block the feeds if it never ends
++
++    async def _watch(self, watch_func, *args, **kwargs):
++        try:
++            return await watch_func(*args, **kwargs)
++        except asyncio.CancelledError as err:
++            if self.should_stop or asyncio.current_task().cancelling():
++                raise  # this feed has to end
++            # only the request got cancelled: ccxt does it to all of them when a feed closes the connection
++            raise ccxt.NetworkError("request cancelled, the connection got closed") from err
++
+     def _subscribe_feeds(self):
+         """
+         Prepares the subscription of unauthenticated and authenticated feeds and subscribe all
+@@ -678,7 +741,13 @@ class CCXTWebsocketConnector(abstract_websocket_exchange.AbstractWebsocketExchan
+         spamming_logs_debug_interval = 1000
+         while not self.should_stop:
+             try:
+-                update_data = await watch_func(*g_args, **g_kwargs)
++                if self._closing is not None:
++                    await self._wait_for_closing()
++                    # self.client might have changed
++                    watch_func = self._get_feed_generator_by_feed()[feed]
++                    continue
++                self._register_candle_feed_event(feed, g_kwargs)
++                update_data = await self._watch(watch_func, *g_args, **g_kwargs)
+ 
+                 self._last_message_time = time.time()
+                 if subsequent_disconnections > 0:
+@@ -694,6 +763,7 @@ class CCXTWebsocketConnector(abstract_websocket_exchange.AbstractWebsocketExchan
+                     # https://docs.ccxt.com/en/latest/ccxt.pro.manual.html?rtd_search=fetchLedger#incremental-data-structures
+                     await asyncio.sleep(self.throttled_ws_updates)
+             except ccxt.NetworkError as err:
++                self._register_interrupted_candle(feed, g_kwargs)
+                 # short reconnect on ping pong timeout or 1st reconnect
+                 is_ping_pong_error = isinstance(err, ccxt.RequestTimeout)
+                 if (
+@@ -737,6 +807,7 @@ class CCXTWebsocketConnector(abstract_websocket_exchange.AbstractWebsocketExchan
+                     1  # wait for a longer time before the next reconnect
+                 )
+             except ccxt.BadRequest as err:
++                self._register_interrupted_candle(feed, g_kwargs)
+                 message = f"Impossible to start {ws_des} feed due to exchange refusing the connection request: {err}."
+                 self.logger.exception(
+                     err,
+@@ -759,6 +830,7 @@ class CCXTWebsocketConnector(abstract_websocket_exchange.AbstractWebsocketExchan
+                 )
+                 return
+             except Exception as err:
++                self._register_interrupted_candle(feed, g_kwargs)
+                 count_error = True
+                 if isinstance(err, ccxt.ExchangeClosedByUser):
+                     if self.should_stop:
+@@ -807,9 +879,128 @@ class CCXTWebsocketConnector(abstract_websocket_exchange.AbstractWebsocketExchan
+             self.feed_tasks[identifier] = asyncio.create_task(
+                 self._feed_task(feed, feed_callback, feed_generator, **kwargs)
+             )
++            if feed is Feeds.CANDLE:
++                self._candle_feeds[identifier] = (feed, feed_callback, kwargs)
+             return True
+         return False
+ 
++    def _register_candle_feed_event(self, feed, feed_kwargs):
++        if feed is Feeds.CANDLE:
++            self._candle_feeds_events[(feed_kwargs.get("timeframe"), feed_kwargs.get("symbol"))] = time.monotonic()
++
++    async def _restart_silent_feeds(self):
++        """
++        Whatever made a candle feed stop: get it running again. A feed is restarted when
++        - its task got cancelled: only stopping the websocket is supposed to do it
++        - or nothing happened in it between 2 checks while the exchange had trades. There is nothing to
++          receive for a pair without trades: its feed is left alone
++        The connection is shared with all the other feeds, it is never closed here.
++        """
++        logged_errors = {}  # time of the last log and failed checks since then, by type of error
++        while not self.should_stop:
++            try:
++                await asyncio.sleep(self.SILENT_FEEDS_CHECK_INTERVAL)
++                for identifier in list(self._candle_feeds):
++                    if self.feed_tasks[identifier].cancelled() and self._is_candle_feed_required(identifier):
++                        await self._restart_candle_feed(identifier, "its task got cancelled")
++                await self._check_next_silent_feed()
++            except (Exception, asyncio.CancelledError) as err:
++                if isinstance(err, asyncio.CancelledError) and asyncio.current_task().cancelling():
++                    # the websocket is stopping
++                    raise
++                # nothing else would notice that this check ended: always keep it running
++                logged_at, failed_checks = logged_errors.get(err.__class__, (None, 0))
++                failed_checks += 1
++                if logged_at is None or time.monotonic() - logged_at >= self.SILENT_FEEDS_ERROR_LOG_INTERVAL:
++                    self.logger.warning(
++                        f"Error when checking silent candle feeds: {err.__class__.__name__}, {failed_checks} failed "
++                        f"checks since the last log of this type: {err}. Checks go on."
++                    )
++                    logged_at, failed_checks = time.monotonic(), 0
++                logged_errors[err.__class__] = (logged_at, failed_checks)
++
++    async def _check_next_silent_feed(self):
++        now = time.monotonic()
++        last_times = {
++            identifier: max(self._get_last_event(identifier), self._silent_feeds_checks.get(identifier, (0,))[0])
++            for identifier in self._candle_feeds
++            # a feed that is done but not cancelled ended on purpose
++            if self._is_candle_feed_required(identifier)
++            and not self.feed_tasks[identifier].done() and self._get_last_event(identifier)
++        }
++        identifier = min(last_times, key=last_times.get, default=None)
++        if identifier is None or now - last_times[identifier] < self.SILENT_FEED_DELAY:
++            return
++        last_event = self._get_last_event(identifier)
++        _, previous_event, previous_candles = self._silent_feeds_checks.get(identifier, (0, 0, []))
++        # if this check fails: check the other feeds first and start over with this one
++        self._silent_feeds_checks[identifier] = (now, 0, [])
++        kwargs = self._candle_feeds[identifier][-1]
++        candles = await asyncio.wait_for(
++            self._fetch_symbol_prices(commons_enums.TimeFrames(kwargs["timeframe"]), kwargs["symbol"], 2),
++            self.SILENT_FEED_TIMEOUT,
++        )
++        self._silent_feeds_checks[identifier] = (now, last_event, candles)
++        if previous_event != last_event or not self._has_new_trades(previous_candles, candles):
++            return
++        await asyncio.sleep(self.SILENT_FEEDS_CHECK_INTERVAL)  # the update might be on its way
++        if self._get_last_event(identifier) == last_event:
++            await self._restart_candle_feed(
++                identifier, f"nothing received for {round(now - last_event)} seconds while the exchange had trades"
++            )
++
++    def _has_new_trades(self, previous_candles, candles):
++        """
++        :return: True when the volume increased. A candle that opened without any trade is not enough
++        """
++        time_index, volume_index = (
++            commons_enums.PriceIndexes.IND_PRICE_TIME.value, commons_enums.PriceIndexes.IND_PRICE_VOL.value
++        )
++        previous_volumes = {candle[time_index]: candle[volume_index] for candle in previous_candles}
++        return bool(previous_volumes) and any(
++            candle[volume_index] > previous_volumes.get(candle[time_index], 0)
++            for candle in candles
++            if candle[time_index] >= max(previous_volumes)
++        )
++
++    def _get_last_event(self, identifier):
++        kwargs = self._candle_feeds[identifier][-1]
++        return self._candle_feeds_events.get((kwargs["timeframe"], kwargs["symbol"]), 0)
++
++    def _is_candle_feed_required(self, identifier):
++        symbol = self._candle_feeds[identifier][-1]["symbol"]
++        return not self.should_stop and (symbol in self.filtered_pairs or symbol in self.watched_pairs)
++
++    async def _restart_candle_feed(self, identifier, reason):
++        feed, feed_callback, kwargs = self._candle_feeds[identifier]
++        symbol, time_frame = kwargs["symbol"], kwargs["timeframe"]
++        previous_task = self.feed_tasks[identifier]
++        previous_task.cancel()
++        # never run 2 tasks for the same feed
++        await asyncio.wait([previous_task], timeout=self.SILENT_FEED_TIMEOUT)
++        if not previous_task.done():
++            raise TimeoutError(f"The {symbol} {time_frame} candle feed can't be stopped")
++        if not self._is_candle_feed_required(identifier):
++            return
++        self.logger.warning(f"Restarting the {symbol} {time_frame} candle feed: {reason}")
++        self._register_interrupted_candle(feed, kwargs)
++        for url, client in list((self.client.clients or {}).items()):
++            if client.connection is None and client.connectionStarted and (
++                self.client.milliseconds() - client.connectionStarted
++                > self.SILENT_FEED_TIMEOUT * commons_constants.MSECONDS_TO_SECONDS
++            ):
++                # an attempt to connect that got cancelled: ccxt waits for its end forever and never tries again
++                self.client.clients.pop(url)
++        # ccxt doesn't subscribe again as long as it knows about a subscription: forget it
++        for client in (self.client.clients or {}).values():
++            for subscription in list(client.subscriptions):
++                if all(f":{name}:" in f":{subscription}:" for name in (symbol, time_frame)):
++                    client.subscriptions.pop(subscription)
++        self._silent_feeds_checks.pop(identifier, None)
++        self.feed_tasks[identifier] = asyncio.create_task(
++            self._feed_task(feed, feed_callback, self._get_feed_generator_by_feed()[feed], **kwargs)
++        )
++
+     async def _wait_for_initialization(self, feed, *g_args, **g_kwargs):
+         if (
+             not self.is_feed_requiring_init(feed)
+@@ -1135,12 +1326,14 @@ class CCXTWebsocketConnector(abstract_websocket_exchange.AbstractWebsocketExchan
+                             continue
+                 if is_previous_candle_closed:
+                     # OHLCV_CHANNEL only takes closed candles
+-                    await self.push_to_channel(
+-                        trading_constants.OHLCV_CHANNEL,
+-                        time_frame,
+-                        symbol,
+-                        previous_candle,
++                    await self._push_closed_candle(
++                        time_frame, symbol, previous_candle, current_candle_time
+                     )
++                elif previous_candle is not None and self._interrupted_candles.get(
++                    (timeframe, symbol)
++                ) == current_candle_time:
++                    # the candle is still open: its update includes everything that was missed
++                    self._interrupted_candles.pop((timeframe, symbol))
+                 self._register_previous_open_candle(timeframe, symbol, candle)
+             await self.push_to_channel(
+                 trading_constants.KLINE_CHANNEL, time_frame, symbol, kline
+@@ -1277,6 +1470,122 @@ class CCXTWebsocketConnector(abstract_websocket_exchange.AbstractWebsocketExchan
+         except KeyError:
+             return None
+ 
++    def _register_interrupted_candle(self, feed, feed_kwargs):
++        """
++        To be called when the websocket got interrupted: updates of the candle that was open might be missing.
++        """
++        if feed is not Feeds.CANDLE:
++            return
++        self._register_candle_feed_event(feed, feed_kwargs)
++        key = (feed_kwargs.get("timeframe"), feed_kwargs.get("symbol"))
++        open_candle = self._get_previous_open_candle(*key)
++        if open_candle is not None:
++            # keep the oldest one: candles of a previous interruption might still be missing
++            self._interrupted_candles.setdefault(
++                key, open_candle[commons_enums.PriceIndexes.IND_PRICE_TIME.value]
++            )
++
++    async def _push_closed_candle(self, time_frame, symbol, closed_candle, current_candle_time):
++        """
++        Push closed_candle, now that the candle of current_candle_time is open.
++        When the websocket was interrupted while closed_candle (or an older candle) was open, closed_candle only
++        contains what was received before the interruption: get it from the exchange first, in a task of its own as
++        updates of the candle that is now open must not wait for the exchange's answer.
++        """
++        key = (time_frame.value, symbol)
++        first_candle_time = self._interrupted_candles.pop(key, None)
++        previous_task = self._refill_tasks.get(key)
++        if first_candle_time is None and (previous_task is None or previous_task.done()):
++            await self.push_to_channel(
++                trading_constants.OHLCV_CHANNEL, time_frame, symbol, closed_candle
++            )
++            return
++        self._refill_tasks[key] = asyncio.create_task(
++            self._refill_and_push_closed_candles(
++                time_frame, symbol, closed_candle, current_candle_time, first_candle_time, previous_task
++            )
++        )
++
++    async def _refill_and_push_closed_candles(
++        self, time_frame, symbol, closed_candle, current_candle_time, first_candle_time, previous_task
++    ):
++        time_index = commons_enums.PriceIndexes.IND_PRICE_TIME.value
++        if previous_task is not None:
++            # push candles in the right order
++            await asyncio.wait([previous_task])
++        candles = [closed_candle]
++        if first_candle_time is not None:
++            try:
++                candles = await self._fetch_closed_candles(
++                    time_frame, symbol, first_candle_time, closed_candle[time_index], current_candle_time
++                )
++                self.logger.debug(
++                    f"Candle refill completed for {symbol} on {time_frame.value}: {len(candles)} candle(s)"
++                )
++            except Exception as err:
++                self.logger.warning(
++                    f"Candle refill failed for {symbol} on {time_frame.value}: {err} ({err.__class__.__name__}). "
++                    f"Trying again when the next candle opens."
++                )
++                self._interrupted_candles[(time_frame.value, symbol)] = first_candle_time
++        # only after a refill that failed: candles before closed_candle have already been pushed as they were.
++        # Replace them but don't push them again, this would trigger evaluators twice
++        older_candles = [candle for candle in candles if candle[time_index] < closed_candle[time_index]]
++        if older_candles:
++            self.bot_mainloop.call_soon_threadsafe(
++                self._replace_closed_candles, time_frame, symbol, older_candles
++            )
++        for candle in candles[len(older_candles):]:
++            await self.push_to_channel(
++                trading_constants.OHLCV_CHANNEL, time_frame, symbol, candle
++            )
++
++    async def _fetch_closed_candles(
++        self, time_frame, symbol, first_candle_time, closed_candle_time, current_candle_time
++    ) -> list:
++        """
++        :return: the candles from first_candle_time to the one before current_candle_time. Uses the rest exchange and
++        therefore its requests queue.
++        """
++        time_index = commons_enums.PriceIndexes.IND_PRICE_TIME.value
++        time_frame_seconds = (
++            commons_enums.TimeFramesMinutes[time_frame] * commons_constants.MINUTE_TO_SECONDS
++        )
++        fetched_candles = await self._fetch_symbol_prices(
++            time_frame,
++            symbol,
++            # + 1: the candle that is currently open is also returned
++            int((current_candle_time - first_candle_time) // time_frame_seconds) + 1,
++        )
++        candles = sorted(
++            (
++                candle
++                for candle in fetched_candles
++                if first_candle_time <= candle[time_index] < current_candle_time
++            ),
++            key=lambda candle: candle[time_index],
++        )
++        candle_times = [candle[time_index] for candle in candles]
++        if first_candle_time not in candle_times or closed_candle_time not in candle_times:
++            raise ValueError("the interrupted candle is not in the exchange's answer")
++        return candles
++
++    async def _fetch_symbol_prices(self, time_frame, symbol, limit) -> list:
++        return await asyncio.wrap_future(
++            asyncio.run_coroutine_threadsafe(
++                self.exchange_manager.exchange.get_symbol_prices(symbol, time_frame, limit=limit),
++                self.bot_mainloop,
++            )
++        ) or []
++
++    def _replace_closed_candles(self, time_frame, symbol, candles):
++        try:
++            self.exchange_manager.get_symbol_data(symbol).symbol_candles[time_frame].merge_candles(candles)
++        except Exception as err:
++            self.logger.exception(
++                err, True, f"Failed to replace {symbol} {time_frame.value} closed candles: {err}"
++            )
++
+     def _register_subsequent_unordered_candle(
+         self, time_frame, symbol, parsed_timeframe, current_candle_time
+     ):

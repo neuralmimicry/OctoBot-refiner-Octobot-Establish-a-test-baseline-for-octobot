@@ -634,6 +634,8 @@ jobs:
           test "$(cat "${runtime_tentacles}/.swarmhpc-baked-count")" -gt 0
           "${CONTAINER_RUNTIME}" exec -i "${CONTAINER_NAME}" python - \
             < neuralmimicry/image-tests/check_surface.py
+          "${CONTAINER_RUNTIME}" exec -i "${CONTAINER_NAME}" python - \
+            < neuralmimicry/image-tests/check_stream_queue.py
           "${CONTAINER_RUNTIME}" exec -i "${CONTAINER_NAME}" sh -c \
             'cat > /tmp/check.py && PYTHONPATH=/octobot python /tmp/check.py' \
             < neuralmimicry/image-tests/check_llm_address.py

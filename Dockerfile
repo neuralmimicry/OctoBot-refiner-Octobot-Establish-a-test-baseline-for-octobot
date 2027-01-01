@@ -36,6 +36,7 @@ RUN python -m venv /opt/venv \
     && pip install --no-cache-dir /tmp/octobot-*.whl \
     && pip install --no-cache-dir -r /tmp/extra_requirements.txt \
     && python /tmp/python-lock/verify_lock.py /tmp/python-lock/langchain.lock langchain_openai \
+    && python /tmp/python-lock/patch_ccxt_stream.py \
     && pip check
 
 FROM python:3.13-slim-trixie

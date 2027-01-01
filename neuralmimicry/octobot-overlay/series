@@ -66,3 +66,5 @@ patches/0062-refuse-unknown-order-types.patch build
 patches/0063-refuse-unknown-order-types-test.patch tests
 patches/0064-send-a-gail-order-once.patch build
 patches/0065-send-a-gail-order-once-test.patch tests
+patches/0070-complete-candles-after-an-interruption.patch build
+patches/0071-complete-candles-after-an-interruption-test.patch tests
